@@ -69,6 +69,105 @@ private:
     size_t count = 0;
 };
 
+
+class ExtKalmanFilter {
+public:
+    ExtKalmanFilter(float h0, float vz0, float b_az0) {}
+
+    void predict(float fz, float dt) {
+        float az = fz - 9.80665f - b_az;
+
+        /* --- State Jacobians --- */
+        F12 = dt;
+        F13 = -0.5f * dt * dt;
+        F23 = -dt;
+
+        B11 = 0.5f * dt * dt;
+        B21 = dt;
+        /* --- --- --- --- --- --- */
+
+        /* --- Process Noise  --- */
+        Q11 = B11 * B11 * _acc_var;
+        Q12 = B11 * B21 * _acc_var;
+        Q22 = B21 * B21 * _acc_var;
+        Q33 = _rw_bias_var * dt;
+        /* --- --- --- --- --- --- */
+
+        /* --- State Prediction --- */
+        h  += vz * dt + 0.5f * az * dt * dt;
+        vz += az * dt;
+
+        /* --- State Covariance Prediction --- */
+        P11 += 2 * P12 * F12 + 2 * P13 * F13 + 2 * P23 * F12 * F13 + P22 * F12 * F12 + P33 * F13 * F13 + Q11;
+        P12 += P13 * F23 + P22 * F12 + P23 * F23 * F12 + P23 * F13 + P33 * F23 * F13 + Q12;
+        P13 += P23 * F12 + P33 * F13;
+        P22 += 2 * P23 * F23 + P33 * F23 * F23 + Q22;
+        P23 += P33 * F23;
+        P33 += Q33;
+    }
+
+    void update(float p, float gate) {
+        const float m_alt = model_altitude();
+        const float H11   = hdot();
+
+        /* --- Innovation --- */
+        const float y = p - m_alt;
+        
+        /* --- Innovation Covariance --- */
+        const float S = P11 * H11 * H11 + R;
+
+        const float nis = (y * y) / S;
+
+        // Normalized Innovation Squared. Outlier rejection technique
+        if (nis > gate) return; // TODO: add rejection count & P inflation. 
+
+        /* --- Kalman Gain --- */
+        const float G11 = P11 / S * H11;
+        const float G21 = P12 / S * H11;
+        const float G31 = P13 / S * H11;
+
+        /* --- State Update --- */
+        h    = h    + G11 * y;
+        vz   = vz   + G21 * y;
+        b_az = b_az + G31 * y;
+        
+        /* --- State Covariance Update (Joseph form) --- */
+        const float J11 = 1.0f -G11 * H11;
+        const float J21 = -G21 * H11;
+        const float J31 = -G31 * H11;
+        
+        P22 = P11 * J21 * J21 + 2 * P12 * J21 + P22 + G21 * G21 * R;
+        P23 = (P11 * J31 + P13) * J21 + P12 * J31 + P23 + G21 * G31 * R;
+        P33 = P11 * J31 * J31 + 2 * P13 * J31 + P33 + G31 * G31 * R;
+        P13 = (P11 * J31 + P13) * J11 + G11 * G31 * R;
+        P12 = (P11 * J21 + P12) * J11 + G11 * G21 * R;
+        P11 = P11 * J11 * J11 + G11 * G11 * R;
+    }
+private:
+    // State vector
+    float h, vz, b_az;
+
+    // Variances
+    float _acc_var, _baro_var, _rw_bias_var;
+
+    // State vector Jacobians [F], [B]
+    float F12, F13, F23;
+    float B11, B21;
+
+    // State vector covariance matrix [P]
+    float P11, P12, P13, P22, P23, P33;
+
+    // Noise matrices
+    float Q11, Q12, Q22, Q33;
+    float R;
+
+    // Observation function
+    float model_altitude() const;
+    
+    // Observation function derivative 
+    float hdot() const;
+};
+
 /**
  * @brief Estimates vertical velocity from a bounded window of altitude samples.
  *
