@@ -69,21 +69,77 @@ private:
     size_t count = 0;
 };
 
+// International Standard Atmosphere (troposphere) constants
+// [Temporary hardcoding]
+namespace Atmosphere {
+    inline constexpr float TEMP_GRADIENT = 0.0065f; // [K/m]
+    inline constexpr float AIR_GAS_CONST = 287.05f; // [J/Kg/K]
+    inline constexpr float TEMP_REF      = 288.15f; // [K]
+    // Exponent of p/p_ref in the hypsometric formula, and its inverse.
+    inline constexpr float N             = GRAVITY / (AIR_GAS_CONST * TEMP_GRADIENT); // g/RL
+    inline constexpr float N_INV         = (AIR_GAS_CONST * TEMP_GRADIENT) / GRAVITY;
+}
+
+#define EKF_PMIN       1.0e-6f
+// Longest IMU gap predict() will integrate across; beyond it the caller must re-init.
+#define EKF_MAX_DT     0.2f // s
+
+#define EKF_NIS_GATE        10.83f  // chi-square, 1 DOF, 99.9%
+#define EKF_INFLATE_AFTER   3       // consecutive rejections before P inflation
+#define EKF_INFLATE_FACTOR  2.0f    // P *= k per further rejection
+#define EKF_P_MAX           1.0e6   // Inflation cap   
 
 class ExtKalmanFilter {
 public:
-    ExtKalmanFilter(float h0, float vz0, float b_az0) {}
+    ExtKalmanFilter() {}
 
-    void predict(float fz, float dt) {
-        float az = fz - 9.80665f - b_az;
+    /**
+     * @brief Initializes the filter's initial state, covariance and noise.
+     *
+     *  Until this isn't called, prediction() and update() won't run.
+     */
+    void init(float h0, float vz0, float b_az0, 
+            float p11, float p22, float p33, 
+            float sigma_acc, float sigma_baro, float sigma_bias) 
+    {
+        _acc_var     = sigma_acc * sigma_acc;
+        _baro_var    = sigma_baro * sigma_baro;
+        _rw_bias_var = sigma_bias * sigma_bias;
+        R = _baro_var;
+
+        h    = h0;
+        vz   = vz0;
+        b_az = b_az0;
+
+        P11 = std::max(p11, EKF_PMIN);
+        P22 = std::max(p22, EKF_PMIN);
+        P33 = std::max(p33, EKF_PMIN);
+
+        P12 = 0.0f;
+        P13 = 0.0f;
+        P23 = 0.0f;
+
+        _is_initialized = true;
+    }
+
+    /**
+     * @return false if the sample was not integrated (non-finite input or dt
+     *         outside (0, EKF_MAX_DT]).
+     */
+    bool predict(float fz, float dt) {
+        if (!_is_initialized) return false;
+
+        if (!std::isfinite(fz) || !(dt > 0.0f) || dt > EKF_MAX_DT) return false;
+
+        const float az = fz - GRAVITY - b_az;
 
         /* --- State Jacobians --- */
-        F12 = dt;
-        F13 = -0.5f * dt * dt;
-        F23 = -dt;
+        const float F12 = dt;
+        const float F13 = -0.5f * dt * dt;
+        const float F23 = -dt;
 
-        B11 = 0.5f * dt * dt;
-        B21 = dt;
+        const float B11 = 0.5f * dt * dt;
+        const float B21 = dt;
         /* --- --- --- --- --- --- */
 
         /* --- Process Noise  --- */
@@ -104,22 +160,44 @@ public:
         P22 += 2 * P23 * F23 + P33 * F23 * F23 + Q22;
         P23 += P33 * F23;
         P33 += Q33;
+
+        return true;
     }
 
-    void update(float p, float gate) {
-        const float m_alt = model_altitude();
-        const float H11   = hdot();
+    /**
+     * @param p    Measured static pressure [Pa]
+     * @param gate NIS rejection threshold (chi-square, 1 DOF)
+     * @return true if the measurement was applied, false if it was rejected.
+     */
+    bool update(float p, float gate) {
+        if (!_is_initialized) return false;
+
+        const float base = pressure_base();
+        if (_p_ref <= 0.0f || base <= 0.0f) return false;
+
+        const float m_pressure = pressureModel(base);
+        const float H11        = pressureGradient(base);
 
         /* --- Innovation --- */
-        const float y = p - m_alt;
+        const float y = p - m_pressure;
         
-        /* --- Innovation Covariance --- */
+        /* --- Innovation Covariance --- */ 
         const float S = P11 * H11 * H11 + R;
 
-        const float nis = (y * y) / S;
+        if (S <= 0.0f || !std::isfinite(y)) return false; // invalid
 
         // Normalized Innovation Squared. Outlier rejection technique
-        if (nis > gate) return; // TODO: add rejection count & P inflation. 
+        _last_nis = (y * y) / S;
+
+        // Inflate P to avoid gate locking.
+        if (_last_nis > gate) {
+            if (_consec_rejections < SIZE_MAX) ++_consec_rejections;
+            if (_consec_rejections >= EKF_INFLATE_AFTER) {
+                inflateCovariance(EKF_INFLATE_FACTOR);
+            }
+            return false;
+        }
+        _consec_rejections = 0;
 
         /* --- Kalman Gain --- */
         const float G11 = P11 / S * H11;
@@ -142,17 +220,40 @@ public:
         P13 = (P11 * J31 + P13) * J11 + G11 * G31 * R;
         P12 = (P11 * J21 + P12) * J11 + G11 * G21 * R;
         P11 = P11 * J11 * J11 + G11 * G11 * R;
+
+        return true;
     }
+
+    /**
+     * @brief Sets the reference atmosphere used by the pressure observation model.
+     *
+     * The state altitude `h` is above the launch pad. `altitudeOffsetM` is the
+     * pad's altitude above the level where pressure equals `pressureRefPa`:
+     * 0 when the reference is the zeroed launchpad pressure, or the launch-site
+     * altitude when the reference is sea-level pressure. Until this is called
+     * with a positive pressure, update() rejects every measurement.
+     */
+    void setAtmosphere(float pressureRefPa, float tempRefK, float altitudeOffsetM) {
+        _p_ref = pressureRefPa;
+        _t_ref = tempRefK;
+        _h_off = altitudeOffsetM;
+    }
+
+    float getEstimatedAltitude() const { return h; }
+    float getEstimatedVelocity() const { return vz; }
+    float getEstimatedBias()     const { return b_az; }
+    float lastNis()              const { return _last_nis; }
 private:
     // State vector
-    float h, vz, b_az;
+    float h = 0.0f, vz = 0.0f, b_az = 0.0f;
 
     // Variances
     float _acc_var, _baro_var, _rw_bias_var;
 
-    // State vector Jacobians [F], [B]
-    float F12, F13, F23;
-    float B11, B21;
+    // Reference atmosphere for the observation model (unset => updates rejected)
+    float _p_ref = 0.0f;
+    float _t_ref = Atmosphere::TEMP_REF;
+    float _h_off = 0.0f;
 
     // State vector covariance matrix [P]
     float P11, P12, P13, P22, P23, P33;
@@ -161,11 +262,38 @@ private:
     float Q11, Q12, Q22, Q33;
     float R;
 
-    // Observation function
-    float model_altitude() const;
-    
-    // Observation function derivative 
-    float hdot() const;
+    size_t _consec_rejections = 0;
+    float _last_nis = 0.0f;
+    bool _is_initialized = false;
+
+    // Base of the hypsometric power law at the current state:
+    // $$ \beta = 1 - \frac{L (h + h_{off})}{T_{ref}} $$
+    // It must stay positive (h below ~44 km for T_ref = 288 K).
+    float pressure_base() const {
+        return 1.0f - Atmosphere::TEMP_GRADIENT * (h + _h_off) / _t_ref;
+    }
+
+    // Observation function: expected pressure at the current altitude
+    // $$ p(h) = p_{ref} \beta^{n}, \quad n = \frac{g}{R_{air} L} $$
+    float pressureModel(float base) const {
+        return _p_ref * powf(base, Atmosphere::N);
+    }
+
+    // Observation function derivative
+    // $$ \frac{dp}{dh} = -\frac{p_{ref}\, n\, L}{T_{ref}} \beta^{n-1} $$
+    float pressureGradient(float base) const {
+        return -_p_ref * Atmosphere::N * Atmosphere::TEMP_GRADIENT / _t_ref * powf(base, Atmosphere::N - 1.0f);
+    }
+
+    void inflateCovariance(float k) {
+        if (P11 * k > EKF_P_MAX || k <= 1.0f) return;
+        P11 *= k;
+        P12 *= k;
+        P13 *= k;
+        P22 *= k;
+        P23 *= k;
+        P33 *= k;
+    }
 };
 
 /**
@@ -320,9 +448,10 @@ private:
     std::shared_ptr<RocketLogger> _logger;
 
     float _max_altitude_read;
-    
+
     // RTOS-Safe Filters
     FixedMedianFilter<ALTITUDE_FILTER_MAX_WINDOW> pressureFilter;
+    ExtKalmanFilter _ekf;
     
     // OLS Apogee Detector: 
     // Window, sample rate, and trigger velocity come from RuntimeConfig.
@@ -332,12 +461,11 @@ private:
     OLSApogeeDetector<APOGEE_DETECTOR_MAX_WINDOW> apogeeDetector;
 
     // Atmospheric Constants
-    static constexpr float TEMP_GRADIENT = 0.0065f; // [K/m]
-    static constexpr float AIR_GAS_CONST = 287.05f; // [J/Kg/K]
-    static constexpr float TEMP_REF      = 288.15f; // [K]
-    
+    static constexpr float TEMP_GRADIENT = Atmosphere::TEMP_GRADIENT; // [K/m]
+    static constexpr float TEMP_REF      = Atmosphere::TEMP_REF;      // [K]
+
     // Precomputed inverse exponent for the altitude formula
-    static constexpr float N_INV = (AIR_GAS_CONST * TEMP_GRADIENT) / GRAVITY;
+    static constexpr float N_INV = Atmosphere::N_INV;
 
     /**
      * @brief Calculates altitude using the hypsometric formula.
