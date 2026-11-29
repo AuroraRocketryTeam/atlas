@@ -80,7 +80,7 @@ namespace Atmosphere {
     inline constexpr float N_INV         = (AIR_GAS_CONST * TEMP_GRADIENT) / GRAVITY;
 }
 
-#define EKF_PMIN       1.0e-6f
+#define EKF_P_MIN       1.0e-6f
 // Longest IMU gap predict() will integrate across; beyond it the caller must re-init.
 #define EKF_MAX_DT     0.2f // s
 
@@ -89,6 +89,8 @@ namespace Atmosphere {
 #define EKF_INFLATE_FACTOR  2.0f    // P *= k per further rejection
 #define EKF_P_MAX           1.0e6   // Inflation cap   
 
+// 3-state Extended Kalman Filter
+// https://kalman-filter.com 
 class ExtKalmanFilter {
 public:
     ExtKalmanFilter() {}
@@ -111,9 +113,9 @@ public:
         vz   = vz0;
         b_az = b_az0;
 
-        P11 = std::max(p11, EKF_PMIN);
-        P22 = std::max(p22, EKF_PMIN);
-        P33 = std::max(p33, EKF_PMIN);
+        P11 = std::max(p11, EKF_P_MIN);
+        P22 = std::max(p22, EKF_P_MIN);
+        P33 = std::max(p33, EKF_P_MIN);
 
         P12 = 0.0f;
         P13 = 0.0f;
@@ -129,7 +131,7 @@ public:
     bool predict(float fz, float dt) {
         if (!_is_initialized) return false;
 
-        if (!std::isfinite(fz) || !(dt > 0.0f) || dt > EKF_MAX_DT) return false;
+        if (!std::isfinite(fz) || dt <= 0.0f || dt > EKF_MAX_DT) return false;
 
         const float az = fz - GRAVITY - b_az;
 
@@ -243,6 +245,8 @@ public:
     float getEstimatedVelocity() const { return vz; }
     float getEstimatedBias()     const { return b_az; }
     float lastNis()              const { return _last_nis; }
+
+    bool isInitialized() const { return _is_initialized; }
 private:
     // State vector
     float h = 0.0f, vz = 0.0f, b_az = 0.0f;
@@ -285,6 +289,7 @@ private:
         return -_p_ref * Atmosphere::N * Atmosphere::TEMP_GRADIENT / _t_ref * powf(base, Atmosphere::N - 1.0f);
     }
 
+    // Gate lockout protection
     void inflateCovariance(float k) {
         if (P11 * k > EKF_P_MAX || k <= 1.0f) return;
         P11 *= k;

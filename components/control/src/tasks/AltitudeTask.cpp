@@ -14,6 +14,35 @@ static constexpr uint32_t UNUSUAL_BAROMETER_DT_MS = 75;
 static constexpr uint32_t ALTITUDE_LOG_INTERVAL_SAMPLES = 1;
 static_assert(ALTITUDE_LOG_INTERVAL_SAMPLES > 0);
 
+// EKF tuning (placeholders until they move into RuntimeConfig)
+static constexpr float EKF_SIGMA_ACC  = 0.5f;   // [m/s^2]          accelerometer noise
+static constexpr float EKF_SIGMA_BARO = 2.0f;   // [Pa]             barometer noise
+static constexpr float EKF_SIGMA_BIAS = 0.02f;  // [m/s^2/sqrt(s)]  accelerometer bias random walk
+// Initial covariance: h (1 m)^2, v (0.1 m/s)^2, bias (0.5 m/s^2)^2
+static constexpr float EKF_P0_H    = 1.0f;
+static constexpr float EKF_P0_V    = 0.01f;
+static constexpr float EKF_P0_BIAS = 0.25f;
+
+/**
+ * @brief World-frame vertical SPECIFIC FORCE (reads +g at rest)
+ */
+static float verticalSpecificForce(const IMUData& imu)
+{
+#if AURORA_HIL_ENABLED
+    // f_z = (R(q) f)_z = third row of R(q) . f   (q: RocketPy body-to-inertial, z up)
+    const float w = static_cast<float>(imu.quaternion_w);
+    const float x = static_cast<float>(imu.quaternion_x);
+    const float y = static_cast<float>(imu.quaternion_y);
+    const float z = static_cast<float>(imu.quaternion_z);
+    return 2.0f * (x * z - w * y)          * imu.acceleration_x
+         + 2.0f * (y * z + w * x)          * imu.acceleration_y
+         + (1.0f - 2.0f * (x * x + y * y)) * imu.acceleration_z;
+#else
+    // assume near-vertical flight.
+    return -imu.acceleration_x;
+#endif
+}
+
 void AltitudeTask::taskFunction()
 {
     LOG_INFO("AltitudeTask", "Starting Altitude task pipeline...");
@@ -29,6 +58,8 @@ void AltitudeTask::taskFunction()
     
     // Baseline for the slew rate limiter
     float lastValidPressure = -1.0f;
+
+    uint32_t lastImuTimestamp = 0;
 
     while (running)
     {
@@ -50,8 +81,14 @@ void AltitudeTask::taskFunction()
             const bool periodChanged =
                 updatedConfig.altitude.apogee_sample_rate_hz != runtimeConfig.altitude.apogee_sample_rate_hz;
 
+            const bool atmosphereChanged =
+                updatedConfig.mission.sea_level_pressure_hpa != runtimeConfig.mission.sea_level_pressure_hpa ||
+                updatedConfig.mission.launch_site_altitude_m != runtimeConfig.mission.launch_site_altitude_m;
+
             runtimeConfig = updatedConfig;
             if (filterChanged || barometerChanged) pressureFilter.reset();
+            // New sensor or reference: re-initialize the EKF from the next barometer sample
+            if (barometerChanged || atmosphereChanged) _ekf = ExtKalmanFilter{};
             if (barometerChanged) {
                 lastTimestamp = 0;
                 lastValidPressure = -1.0f;
@@ -70,6 +107,14 @@ void AltitudeTask::taskFunction()
                      static_cast<unsigned long>(runtimeConfig.config_revision));
         }
 
+        IMUData imuData;
+        if (_rocketModel->getBNO055Data(imuData) == SensorReadStatus::OK && imuData.timestamp != lastImuTimestamp) {
+            // Timestamps are in ms (sim time in HIL): convert to seconds.
+            const float dt = lastImuTimestamp != 0 ? static_cast<float>(imuData.timestamp - lastImuTimestamp) * 1.0e-3f : 0.0f;
+            lastImuTimestamp = imuData.timestamp;
+            if (dt > 0.0f) _ekf.predict(verticalSpecificForce(imuData), dt);   // does nothing until initialized
+        }
+
         PressureSensorData baroData;
         SensorReadStatus baro_status = runtimeConfig.altitude.selected_barometer == 1
             ? _rocketModel->getMS561101BA03Data_1(baroData)
@@ -80,6 +125,33 @@ void AltitudeTask::taskFunction()
             continue;
         }
         
+        // --- EKF update: once per NEW barometer sample, with the raw pressure ---
+        // (the duplicate check above guarantees this sample has not been fused yet;
+        {
+            float pRef, hOff;
+            if (_rocketModel->isBarometerZeroed()) {
+                pRef = _rocketModel->getLaunchpadBasePressure();
+                hOff = 0.0f;
+            } else {
+                pRef = runtimeConfig.mission.sea_level_pressure_hpa * 100.0f;
+                hOff = runtimeConfig.mission.launch_site_altitude_m;
+            }
+            // Same temperature reference as calculateAltitude()
+            const float tRef = _rocketModel->isTemperatureZeroed()
+                ? _rocketModel->getLaunchpadBaseTemperature() : TEMP_REF;
+
+            if (!_ekf.isInitialized()) {
+                // Lazy init: seed h from this sample so the first innovation is ~0
+                _ekf.setAtmosphere(pRef, tRef, hOff);
+                _ekf.init(calculateAltitude(baroData.pressure, pRef) - hOff, 0.0f, 0.0f,
+                          EKF_P0_H, EKF_P0_V, EKF_P0_BIAS,
+                          EKF_SIGMA_ACC, EKF_SIGMA_BARO, EKF_SIGMA_BIAS);
+                LOG_INFO("AltitudeTask", "EKF initialized: h0=%.2f m pRef=%.1f Pa tRef=%.2f K", _ekf.getEstimatedAltitude(), pRef, tRef);
+            } else {
+                _ekf.update(baroData.pressure, EKF_NIS_GATE);
+            }
+        }
+
         const uint32_t sampleDtMs = lastTimestamp == 0 ? 0 : baroData.timestamp - lastTimestamp;
         lastTimestamp = baroData.timestamp;
         float rawPressure = baroData.pressure;
@@ -123,11 +195,13 @@ void AltitudeTask::taskFunction()
             _max_altitude_read = currentAltitude;
         }
 
-        // Update Model
-        _rocketModel->setCurrentHeight(currentAltitude);
-        
-        float currentVelocity = apogeeDetector.getVelocity();
+        // Update Model: publish the EKF state once per barometer sample 
+        const bool useEkf = _ekf.isInitialized();
+        const float olsVelocity = apogeeDetector.getVelocity();
+        const float publishedAltitude = useEkf ? _ekf.getEstimatedAltitude() : currentAltitude;
+        float currentVelocity = useEkf ? _ekf.getEstimatedVelocity() : olsVelocity;
 
+        _rocketModel->setCurrentHeight(publishedAltitude);
         _rocketModel->setHeightGainSpeed(currentVelocity, baroData.timestamp);
 
         // Preserve the exact data consumed by the apogee detector so flight
@@ -137,7 +211,7 @@ void AltitudeTask::taskFunction()
             _logger->logSensorData(AltitudeData{
                 filteredPressure,
                 currentAltitude,
-                currentVelocity,
+                olsVelocity,
                 apogeeDetector.isReady(),
                 apogeeDetector.isRising(),
                 baroData.timestamp,
@@ -145,7 +219,12 @@ void AltitudeTask::taskFunction()
         }
 
         LOG_EVERY_MS(ALTITUDE_LOG_PERIOD_MS, INFO, "AltitudeTask", "Alt: %0.2f m | Vz: %0.2f m/s | Max: %0.2f m",
-                     currentAltitude, currentVelocity, _max_altitude_read);
+                     currentAltitude, olsVelocity, _max_altitude_read);
+        // EKF vs OLS
+        LOG_EVERY_MS(ALTITUDE_LOG_PERIOD_MS, INFO, "AltitudeTask",
+                     "EKF h=%0.2f m v=%0.2f m/s b=%0.3f m/s^2 nis=%0.2f fz=%0.2f | OLS h=%0.2f v=%0.2f",
+                     _ekf.getEstimatedAltitude(), _ekf.getEstimatedVelocity(), _ekf.getEstimatedBias(),
+                     _ekf.lastNis(), verticalSpecificForce(imuData), currentAltitude, olsVelocity);
 
         const uint32_t sampleAgeMs = Utils::millis() - baroData.timestamp;
         LOG_EVERY_MS(ALTITUDE_DIAGNOSTIC_PERIOD_MS, INFO, "AltitudeTask", "Baro timing: dt=%lu ms age=%lu ms Vz=%0.2f m/s%s",
@@ -164,6 +243,7 @@ void AltitudeTask::onTaskStart()
     // (no power cycle) doesn't inherit filter state from the last flight.
     pressureFilter.reset();
     apogeeDetector.reset();
+    _ekf = ExtKalmanFilter{};   // re-initialized lazily
     _max_altitude_read = -1000.0f;
     LOG_INFO("AltitudeTask", "State reset for new run");
 }
