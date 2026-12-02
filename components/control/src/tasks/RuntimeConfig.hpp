@@ -29,7 +29,7 @@ class IBoardHardware;
  * 4. Add validation in runtime_config_validate_each(). Keep the validation
  *    limits aligned with the schema min/max values.
  * 5. For an operator-editable field in MissionConfig, FlightParametersConfig,
- *    AltitudeConfig, RecoveryConfig, or ActuatorConfig, add parsing in
+ *    AltitudeConfig, RecoveryConfig, EkfConfig or ActuatorConfig, add parsing in
  *    runtime_config_update_from_json(). Calibration and telemetry remain
  *    inspection-only unless deliberately promoted later.
  * 6. Add serialization in runtime_config_to_json().
@@ -103,6 +103,7 @@ struct RuntimeConfig {
     StorageLoggingConfig storage_logging;
     ActuatorConfig actuators;
     FlightTransitionConfig flight_transitions;
+    EkfConfig kalman;
 };
 
 struct RuntimeConfigValidationItem {

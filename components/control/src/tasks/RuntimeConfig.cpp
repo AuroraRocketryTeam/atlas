@@ -56,7 +56,7 @@ static portMUX_TYPE s_config_mux = portMUX_INITIALIZER_UNLOCKED;
 static RuntimeConfig make_default_config()
 {
     RuntimeConfig cfg = {};
-    cfg.schema_version = 9;
+    cfg.schema_version = 10;
     cfg.config_revision = 1;
     snprintf(cfg.mission.rocket_name, sizeof(cfg.mission.rocket_name), "%s", "Atlas Manny");
     snprintf(cfg.mission.launch_site, sizeof(cfg.mission.launch_site), "%s", "Launch Site");
@@ -84,6 +84,12 @@ static RuntimeConfig make_default_config()
     cfg.altitude.apogee_trigger_velocity_mps = -0.5f;
     cfg.altitude.apogee_confirmation_windows = 5;
     cfg.altitude.selected_barometer = 1;
+    cfg.kalman.sigma_acc = 0.5f;
+    cfg.kalman.sigma_baro = 2.0f;
+    cfg.kalman.sigma_bias = 0.02f;
+    cfg.kalman.P0_h = 1.0f;
+    cfg.kalman.P0_v = 0.01f;
+    cfg.kalman.P0_bias = 0.25f;
     cfg.calibration.timeout_ms = 10000;
     cfg.calibration.barometer_samples = 100;
     cfg.calibration.temperature_samples = 100;
@@ -168,6 +174,13 @@ static bool legacy_v8_checksum_ok(RuntimeConfig cfg)
     return storedChecksum == fnv1a32(&cfg, offsetof(RuntimeConfig, flight_transitions));
 }
 
+static bool legacy_v9_checksum_ok(RuntimeConfig cfg)
+{
+    const uint32_t storedChecksum = cfg.checksum;
+    cfg.checksum = 0;
+    return storedChecksum == fnv1a32(&cfg, offsetof(RuntimeConfig, kalman));
+}
+
 static void update_checksum(RuntimeConfig *cfg)
 {
     if (cfg != nullptr) {
@@ -238,7 +251,7 @@ esp_err_t runtime_config_validate_each(const RuntimeConfig *cfg, RuntimeConfigVa
     // Keep validation ranges aligned with runtime_config_schema_json(). The
     // dashboard uses schema ranges for client-side checks, but firmware repeats
     // validation here because NVS and HTTP input cannot be trusted.
-    if (cfg->schema_version != 9) error("schema_version", "Unsupported runtime config schema");
+    if (cfg->schema_version != 10) error("schema_version", "Unsupported runtime config schema");
     if (cfg->storage_logging.flight_filename[0] == '\0') error("storage.flight_filename", "Flight filename is required");
     if (cfg->actuators.pulse_count < 1 || cfg->actuators.pulse_count > 10) {
         error("actuators.pulse_count", "Actuator pulse count must be between 1 and 10");
@@ -316,6 +329,13 @@ esp_err_t runtime_config_validate_each(const RuntimeConfig *cfg, RuntimeConfigVa
     if (cfg->calibration.barometer_samples < 1 || cfg->calibration.barometer_samples > 1000) error("calibration.barometer_samples", "Barometer calibration samples must be between 1 and 1000");
     if (cfg->calibration.temperature_samples < 1 || cfg->calibration.temperature_samples > 1000) error("calibration.temperature_samples", "Temperature samples must be between 1 and 1000");
     if (cfg->recovery.mode > RecoveryMode::TwoParachuteMode) error("recovery.mode", "Recovery mode is invalid");
+
+    if (!std::isfinite(cfg->kalman.sigma_acc) || cfg->kalman.sigma_acc < 0.01f || cfg->kalman.sigma_acc > 50.0f)  error("kalman.sigma_acc", "Accelerometer noise must be between 0.01 and 50 m/s^2");
+    if (!std::isfinite(cfg->kalman.sigma_baro) || cfg->kalman.sigma_baro < 0.1f || cfg->kalman.sigma_baro > 500.0f) error("kalman.sigma_baro", "Barometer noise must be between 0.1 and 500 Pa");
+    if (!std::isfinite(cfg->kalman.sigma_bias) || cfg->kalman.sigma_bias < 1e-4f || cfg->kalman.sigma_bias > 5.0f) error("kalman.sigma_bias", "Bias random walk must be between 1e-4 and 5.0 m/s^2/sqrt(s)");
+    if (!std::isfinite(cfg->kalman.P0_h) || cfg->kalman.P0_h < 1e-6f || cfg->kalman.P0_h > 1.0e4f) error("kalman.P0_h", "Initial altitude variance must be between 1e-6 and 1e4 m^2");
+    if (!std::isfinite(cfg->kalman.P0_v) || cfg->kalman.P0_v < 1e-6f || cfg->kalman.P0_v > 1.0e4f) error("kalman.P0_v", "Initial velocity variance must be between 1e-6 and 1e4 (m/s)^2");
+    if (!std::isfinite(cfg->kalman.P0_bias) || cfg->kalman.P0_bias < 1e-6f || cfg->kalman.P0_bias > 100.0f) error("kalman.P0_bias", "Initial bias variance must be between 1e-6 and 100 (m/s^2)^2");  
 
     return has_error ? ESP_ERR_INVALID_ARG : ESP_OK;
 }
@@ -420,12 +440,13 @@ esp_err_t runtime_config_init(IBoardHardware *board)
                           size == offsetof(RuntimeConfig, storage_logging) &&
                           cfg.schema_version == 6 && legacy_v6_checksum_ok(cfg);
     if (legacyV6) {
-        cfg.schema_version = 9;
+        cfg.schema_version = 10;
         snprintf(cfg.storage_logging.flight_filename, sizeof(cfg.storage_logging.flight_filename),
                  "%s", "flight_telemetry_000001.jsonl");
         cfg.actuators.pulse_count = 3;
         cfg.actuators.pulse_duration_ms = 3;
         cfg.flight_transitions = make_default_config().flight_transitions;
+        cfg.kalman = make_default_config().kalman;
         return runtime_config_save(&cfg);
     }
 
@@ -433,10 +454,11 @@ esp_err_t runtime_config_init(IBoardHardware *board)
                           size == offsetof(RuntimeConfig, actuators) &&
                           cfg.schema_version == 7 && legacy_v7_checksum_ok(cfg);
     if (legacyV7) {
-        cfg.schema_version = 9;
+        cfg.schema_version = 10;
         cfg.actuators.pulse_count = 3;
         cfg.actuators.pulse_duration_ms = 3;
         cfg.flight_transitions = make_default_config().flight_transitions;
+        cfg.kalman = make_default_config().kalman;
         return runtime_config_save(&cfg);
     }
 
@@ -444,8 +466,19 @@ esp_err_t runtime_config_init(IBoardHardware *board)
                           size == offsetof(RuntimeConfig, flight_transitions) &&
                           cfg.schema_version == 8 && legacy_v8_checksum_ok(cfg);
     if (legacyV8) {
-        cfg.schema_version = 9;
+        cfg.schema_version = 10;
         cfg.flight_transitions = make_default_config().flight_transitions;
+        cfg.kalman = make_default_config().kalman;
+        return runtime_config_save(&cfg);
+    }
+
+    const bool legacyV9 = err == ESP_OK &&
+                          size == offsetof(RuntimeConfig, kalman) &&
+                          cfg.schema_version == 9 && legacy_v9_checksum_ok(cfg);
+
+    if (legacyV9) {
+        cfg.schema_version = 10;
+        cfg.kalman = make_default_config().kalman;
         return runtime_config_save(&cfg);
     }
 
@@ -700,6 +733,13 @@ esp_err_t runtime_config_update_from_json(const char *json, RuntimeConfig *updat
     if (json_update_uint_if_present(json, "apogee_detection_window_size", &cfg.altitude.apogee_window_size) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "apogee_sample_rate_hz", &cfg.altitude.apogee_sample_rate_hz) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "apogee_trigger_velocity_mps", &cfg.altitude.apogee_trigger_velocity_mps) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "kalman_sigma_acc", &cfg.kalman.sigma_acc) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "kalman_sigma_baro", &cfg.kalman.sigma_baro) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "kalman_sigma_bias", &cfg.kalman.sigma_bias) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "kalman_p0_h", &cfg.kalman.P0_h) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "kalman_p0_v", &cfg.kalman.P0_v) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "kalman_p0_bias", &cfg.kalman.P0_bias) != ESP_OK) return ESP_ERR_INVALID_ARG;
+
     uint32_t apogeeConfirmationWindows = cfg.altitude.apogee_confirmation_windows;
     if (json_update_uint_if_present(json, "apogee_confirmation_windows", &apogeeConfirmationWindows) != ESP_OK || apogeeConfirmationWindows > UINT8_MAX) return ESP_ERR_INVALID_ARG;
     cfg.altitude.apogee_confirmation_windows = static_cast<uint8_t>(apogeeConfirmationWindows);
@@ -783,8 +823,8 @@ esp_err_t runtime_config_import_from_json(const char *json, RuntimeConfig *updat
     if (root == nullptr) return ESP_ERR_INVALID_ARG;
     const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "recovery_mode");
     const char *mode_name = cJSON_IsString(mode) ? mode->valuestring : nullptr;
-    // One schema key and 35 persisted values. Reject missing, duplicate, and extra fields.
-    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 36 &&
+    // One schema key and 41 persisted values. Reject missing, duplicate, and extra fields.
+    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 42 &&
         import_uint(root, "schema_version", &cfg.schema_version) &&
         import_string(root, "rocket_name", cfg.mission.rocket_name, sizeof(cfg.mission.rocket_name)) &&
         import_string(root, "launch_site", cfg.mission.launch_site, sizeof(cfg.mission.launch_site)) &&
@@ -818,6 +858,12 @@ esp_err_t runtime_config_import_from_json(const char *json, RuntimeConfig *updat
         import_uint(root, "calibration_timeout_ms", &cfg.calibration.timeout_ms) &&
         import_uint(root, "barometer_calibration_samples", &cfg.calibration.barometer_samples) &&
         import_uint(root, "temperature_calibration_samples", &cfg.calibration.temperature_samples) &&
+        import_float(root, "kalman_sigma_acc", &cfg.kalman.sigma_acc) &&
+        import_float(root, "kalman_sigma_baro", &cfg.kalman.sigma_baro) &&
+        import_float(root, "kalman_sigma_bias", &cfg.kalman.sigma_bias) &&
+        import_float(root, "kalman_p0_h", &cfg.kalman.P0_h) &&
+        import_float(root, "kalman_p0_v", &cfg.kalman.P0_v) &&
+        import_float(root, "kalman_p0_bias", &cfg.kalman.P0_bias) &&
         mode_name != nullptr &&
         (strcmp(mode_name, "one_parachute") == 0 || strcmp(mode_name, "two_parachute") == 0) &&
         import_uint(root, "actuator_pulse_count", &cfg.actuators.pulse_count) &&
@@ -887,6 +933,7 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
         "\"airbrakes_open_rate_per_s\":%.9g,\"airbrakes_close_rate_per_s\":%.9g,"
         "\"altitude_filter_window\":%lu,\"altitude_max_pressure_rate_pa_per_s\":%.9g,"
         "\"apogee_detection_window_size\":%lu,\"apogee_sample_rate_hz\":%.9g,\"apogee_trigger_velocity_mps\":%.9g,\"apogee_confirmation_windows\":%u,"
+        "\"kalman_sigma_acc\":%.9g,\"kalman_sigma_baro\":%.9g,\"kalman_sigma_bias\":%.9g,\"kalman_p0_h\":%.9g,\"kalman_p0_v\":%.9g,\"kalman_p0_bias\":%.9g,"
         "\"selected_barometer\":%u,\"calibration_timeout_ms\":%lu,"
         "\"barometer_calibration_samples\":%lu,\"temperature_calibration_samples\":%lu,"
         "\"ms56_i2c_addr_1\":\"0x%02X\",\"ms56_i2c_addr_2\":\"0x%02X\",\"bno055_i2c_addr\":\"0x%02X\","
@@ -929,6 +976,12 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
         static_cast<double>(cfg->altitude.apogee_sample_rate_hz),
         static_cast<double>(cfg->altitude.apogee_trigger_velocity_mps),
         static_cast<unsigned>(cfg->altitude.apogee_confirmation_windows),
+        static_cast<double>(cfg->kalman.sigma_acc),
+        static_cast<double>(cfg->kalman.sigma_baro),
+        static_cast<double>(cfg->kalman.sigma_bias),
+        static_cast<double>(cfg->kalman.P0_h),
+        static_cast<double>(cfg->kalman.P0_v),
+        static_cast<double>(cfg->kalman.P0_bias),
         static_cast<unsigned>(cfg->altitude.selected_barometer),
         static_cast<unsigned long>(cfg->calibration.timeout_ms),
         static_cast<unsigned long>(cfg->calibration.barometer_samples),
@@ -992,6 +1045,12 @@ esp_err_t runtime_config_schema_json(char *out, size_t out_size)
         "{\"key\":\"apogee_trigger_velocity_mps\",\"label\":\"Apogee trigger velocity\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m/s\",\"editable\":true,\"locked_after_ready\":true},"
         "{\"key\":\"apogee_confirmation_windows\",\"label\":\"Apogee confirmation\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"fits\",\"editable\":true,\"locked_after_ready\":true,\"min\":1,\"max\":10,\"description\":\"Consecutive descending OLS fits required to confirm apogee.\"},"
         "{\"key\":\"selected_barometer\",\"label\":\"Selected barometer\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true},"
+        "{\"key\":\"kalman_sigma_acc\",\"label\":\"Accelerometer noise\",\"group\":\"Kalman Filter\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m/s^2\",\"editable\":true,\"locked_after_ready\":true,\"min\":0.01,\"max\":50,\"description\":\"Standard deviation of the vertical acceleration input. Higher values trust the barometer more.\"},"
+        "{\"key\":\"kalman_sigma_baro\",\"label\":\"Barometer noise\",\"group\":\"Kalman Filter\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"Pa\",\"editable\":true,\"locked_after_ready\":true,\"min\":0.1,\"max\":500,\"description\":\"Standard deviation of one pressure sample. Higher values trust the accelerometer more.\"},"
+        "{\"key\":\"kalman_sigma_bias\",\"label\":\"Accelerometer bias random walk\",\"group\":\"Kalman Filter\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m/s^2/sqrt(s)\",\"editable\":true,\"locked_after_ready\":true,\"min\":0.0001,\"max\":5,\"description\":\"How fast the accelerometer bias may drift. Too high lets the bias absorb real acceleration.\"},"
+        "{\"key\":\"kalman_p0_h\",\"label\":\"Initial altitude variance\",\"group\":\"Kalman Filter\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m^2\",\"editable\":true,\"locked_after_ready\":true,\"min\":0.000001,\"max\":10000,\"description\":\"Altitude uncertainty when the filter initializes from the first barometer sample.\"},"
+        "{\"key\":\"kalman_p0_v\",\"label\":\"Initial velocity variance\",\"group\":\"Kalman Filter\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"(m/s)^2\",\"editable\":true,\"locked_after_ready\":true,\"min\":0.000001,\"max\":10000,\"description\":\"Velocity uncertainty at initialization. The filter starts at rest on the pad.\"},"
+        "{\"key\":\"kalman_p0_bias\",\"label\":\"Initial bias variance\",\"group\":\"Kalman Filter\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"(m/s^2)^2\",\"editable\":true,\"locked_after_ready\":true,\"min\":0.000001,\"max\":100,\"description\":\"Accelerometer bias uncertainty at initialization.\"},"
         "{\"key\":\"calibration_timeout_ms\",\"label\":\"Calibration timeout\",\"group\":\"Calibration\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"ms\",\"editable\":false},"
         "{\"key\":\"barometer_calibration_samples\",\"label\":\"Barometer samples\",\"group\":\"Calibration\",\"source\":\"RuntimeConfig / NVS\",\"editable\":false},"
         "{\"key\":\"temperature_calibration_samples\",\"label\":\"Temperature samples\",\"group\":\"Calibration\",\"source\":\"RuntimeConfig / NVS\",\"editable\":false},"

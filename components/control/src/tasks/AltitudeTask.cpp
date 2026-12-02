@@ -14,15 +14,6 @@ static constexpr uint32_t UNUSUAL_BAROMETER_DT_MS = 75;
 static constexpr uint32_t ALTITUDE_LOG_INTERVAL_SAMPLES = 1;
 static_assert(ALTITUDE_LOG_INTERVAL_SAMPLES > 0);
 
-// EKF tuning (placeholders until they move into RuntimeConfig)
-static constexpr float EKF_SIGMA_ACC  = 0.5f;   // [m/s^2]          accelerometer noise
-static constexpr float EKF_SIGMA_BARO = 2.0f;   // [Pa]             barometer noise
-static constexpr float EKF_SIGMA_BIAS = 0.02f;  // [m/s^2/sqrt(s)]  accelerometer bias random walk
-// Initial covariance: h (1 m)^2, v (0.1 m/s)^2, bias (0.5 m/s^2)^2
-static constexpr float EKF_P0_H    = 1.0f;
-static constexpr float EKF_P0_V    = 0.01f;
-static constexpr float EKF_P0_BIAS = 0.25f;
-
 /**
  * @brief World-frame vertical SPECIFIC FORCE (reads +g at rest)
  */
@@ -85,10 +76,18 @@ void AltitudeTask::taskFunction()
                 updatedConfig.mission.sea_level_pressure_hpa != runtimeConfig.mission.sea_level_pressure_hpa ||
                 updatedConfig.mission.launch_site_altitude_m != runtimeConfig.mission.launch_site_altitude_m;
 
+            const bool ekfChanged = 
+                updatedConfig.kalman.sigma_acc != runtimeConfig.kalman.sigma_acc ||
+                updatedConfig.kalman.sigma_baro != runtimeConfig.kalman.sigma_baro ||
+                updatedConfig.kalman.sigma_bias != runtimeConfig.kalman.sigma_bias ||
+                updatedConfig.kalman.P0_h != runtimeConfig.kalman.P0_h ||
+                updatedConfig.kalman.P0_v != runtimeConfig.kalman.P0_v ||
+                updatedConfig.kalman.P0_bias != runtimeConfig.kalman.P0_bias;
+
             runtimeConfig = updatedConfig;
             if (filterChanged || barometerChanged) pressureFilter.reset();
             // New sensor or reference: re-initialize the EKF from the next barometer sample
-            if (barometerChanged || atmosphereChanged) _ekf = ExtKalmanFilter{};
+            if (barometerChanged || atmosphereChanged || ekfChanged) _ekf = ExtKalmanFilter{};
             if (barometerChanged) {
                 lastTimestamp = 0;
                 lastValidPressure = -1.0f;
@@ -144,11 +143,11 @@ void AltitudeTask::taskFunction()
                 // Lazy init: seed h from this sample so the first innovation is ~0
                 _ekf.setAtmosphere(pRef, tRef, hOff);
                 _ekf.init(calculateAltitude(baroData.pressure, pRef) - hOff, 0.0f, 0.0f,
-                          EKF_P0_H, EKF_P0_V, EKF_P0_BIAS,
-                          EKF_SIGMA_ACC, EKF_SIGMA_BARO, EKF_SIGMA_BIAS);
+                          runtimeConfig.kalman.P0_h, runtimeConfig.kalman.P0_v, runtimeConfig.kalman.P0_bias,
+                          runtimeConfig.kalman.sigma_acc, runtimeConfig.kalman.sigma_baro, runtimeConfig.kalman.sigma_bias);
                 LOG_INFO("AltitudeTask", "EKF initialized: h0=%.2f m pRef=%.1f Pa tRef=%.2f K", _ekf.getEstimatedAltitude(), pRef, tRef);
             } else {
-                _ekf.update(baroData.pressure, EKF_NIS_GATE);
+                _ekf.update(baroData.pressure, ExtKalmanFilter::NIS_GATE);
             }
         }
 

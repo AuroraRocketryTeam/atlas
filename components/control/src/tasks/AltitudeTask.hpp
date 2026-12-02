@@ -32,6 +32,15 @@ struct AltitudeConfig {
     uint8_t selected_barometer;
 };
 
+struct EkfConfig {
+    float sigma_acc;
+    float sigma_baro;
+    float sigma_bias;
+    float P0_h;
+    float P0_v;
+    float P0_bias;
+};
+
 /**
  * @brief RTOS-Safe Median Filter using fixed-size arrays.
  */
@@ -80,19 +89,17 @@ namespace Atmosphere {
     inline constexpr float N_INV         = (AIR_GAS_CONST * TEMP_GRADIENT) / GRAVITY;
 }
 
-#define EKF_P_MIN       1.0e-6f
-// Longest IMU gap predict() will integrate across; beyond it the caller must re-init.
-#define EKF_MAX_DT     0.2f // s
-
-#define EKF_NIS_GATE        10.83f  // chi-square, 1 DOF, 99.9%
-#define EKF_INFLATE_AFTER   3       // consecutive rejections before P inflation
-#define EKF_INFLATE_FACTOR  2.0f    // P *= k per further rejection
-#define EKF_P_MAX           1.0e6   // Inflation cap   
-
 // 3-state Extended Kalman Filter
 // https://kalman-filter.com 
 class ExtKalmanFilter {
 public:
+    static constexpr float P_MIN          = 1.0e-6f;  // covariance floor
+    static constexpr float P_MAX          = 1.0e6f;   // inflation cap
+    static constexpr float MAX_DT_S       = 0.2f;     // longest IMU gap predict() integrates
+    static constexpr float NIS_GATE       = 10.83f;   // chi-square, 1 DOF, 99.9%
+    static constexpr int   INFLATE_AFTER  = 3;        // consecutive rejections before inflation
+    static constexpr float INFLATE_FACTOR = 2.0f;     // P *= k per further rejection
+
     ExtKalmanFilter() {}
 
     /**
@@ -113,9 +120,9 @@ public:
         vz   = vz0;
         b_az = b_az0;
 
-        P11 = std::max(p11, EKF_P_MIN);
-        P22 = std::max(p22, EKF_P_MIN);
-        P33 = std::max(p33, EKF_P_MIN);
+        P11 = std::max(p11, P_MIN);
+        P22 = std::max(p22, P_MIN);
+        P33 = std::max(p33, P_MIN);
 
         P12 = 0.0f;
         P13 = 0.0f;
@@ -131,7 +138,7 @@ public:
     bool predict(float fz, float dt) {
         if (!_is_initialized) return false;
 
-        if (!std::isfinite(fz) || dt <= 0.0f || dt > EKF_MAX_DT) return false;
+        if (!std::isfinite(fz) || dt <= 0.0f || dt > MAX_DT_S) return false;
 
         const float az = fz - GRAVITY - b_az;
 
@@ -194,8 +201,8 @@ public:
         // Inflate P to avoid gate locking.
         if (_last_nis > gate) {
             if (_consec_rejections < SIZE_MAX) ++_consec_rejections;
-            if (_consec_rejections >= EKF_INFLATE_AFTER) {
-                inflateCovariance(EKF_INFLATE_FACTOR);
+            if (_consec_rejections >= INFLATE_AFTER) {
+                inflateCovariance(INFLATE_FACTOR);
             }
             return false;
         }
@@ -291,7 +298,7 @@ private:
 
     // Gate lockout protection
     void inflateCovariance(float k) {
-        if (P11 * k > EKF_P_MAX || k <= 1.0f) return;
+        if (P11 * k > P_MAX || k <= 1.0f) return;
         P11 *= k;
         P12 *= k;
         P13 *= k;
