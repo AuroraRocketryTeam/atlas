@@ -520,7 +520,6 @@ def on_airbrakes_telemetry(telemetry):
             "vertical_velocity_mps": float(telemetry.vertical_velocity_mps),
             "deployment": float(telemetry.deployment),
             "predicted_apogee_m": float(telemetry.predicted_apogee_m),
-            "apogee_closed_m": finite_or_none(telemetry.apogee_closed_m),
             "compute_us": int(telemetry.compute_us),
         })
 

@@ -5,8 +5,8 @@
 #include "RocketLogger.hpp"
 #include "IStateMachine.hpp"
 
+#include <cstdint>
 #include <memory>
-#include "airbrakes/AirbrakesController.hpp"
 #include "freertos/semphr.h"
 
 struct AirbrakesConfig {
@@ -33,9 +33,6 @@ private:
     std::shared_ptr<RocketModel> _rocketModel;
 
     std::shared_ptr<RocketLogger> _logger;
-
-    // Params point at the single embedded Cd table
-    AirbrakesController _controller{};
 
     IStateMachine* _fsm;
 

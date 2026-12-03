@@ -42,10 +42,10 @@ PAYLOAD_SIZE = struct.calcsize(PAYLOAD_FMT)
 # then the airbrake controller cycle (AirbrakesTelemetry):
 # ab_cycle, ab_timestamp_ms, ab_velocity_timestamp_ms, ab_flags,
 # ab_altitude_m, ab_vertical_velocity_mps, ab_deployment, ab_predicted_apogee_m,
-# ab_apogee_closed_m, ab_compute_us,
+# ab_compute_us,
 # ab_target_apogee_m, ab_opening_altitude_m, ab_dry_mass_kg, ab_reference_area_m2,
 # ab_launch_site_altitude_m, ab_prediction_dt_s, ab_prediction_max_steps
-COMMAND_FMT = "<fBBfBfffI" + "IIIB5fI" + "6fI"
+COMMAND_FMT = "<fBBfBfffI" + "IIIB4fI" + "6fI"
 COMMAND_SIZE = struct.calcsize(COMMAND_FMT)
 
 # These values intentionally mirror RocketState in IStateMachine.hpp / RocketFSM.
@@ -226,7 +226,7 @@ def decode_fc_command(payload):
     (
         ab_cycle, ab_timestamp_ms, ab_velocity_timestamp_ms, ab_flags,
         ab_altitude_m, ab_vertical_velocity_mps, ab_deployment, ab_predicted_apogee_m,
-        ab_apogee_closed_m, ab_compute_us,
+        ab_compute_us,
         ab_target_apogee_m, ab_opening_altitude_m, ab_dry_mass_kg, ab_reference_area_m2,
         ab_launch_site_altitude_m, ab_prediction_dt_s, ab_prediction_max_steps,
     ) = values[9:]
@@ -240,7 +240,6 @@ def decode_fc_command(payload):
         vertical_velocity_mps=ab_vertical_velocity_mps,
         deployment=ab_deployment,
         predicted_apogee_m=ab_predicted_apogee_m,
-        apogee_closed_m=ab_apogee_closed_m,
         compute_us=int(ab_compute_us),
         target_apogee_m=ab_target_apogee_m,
         opening_altitude_m=ab_opening_altitude_m,
@@ -318,8 +317,6 @@ class AirbrakesTelemetry:
     """Airbrake controller cycle reported with one command (cycle 0 = law not run yet).
 
     Mirrors AirbrakesTelemetry in AirbrakesData.hpp. Altitudes are m AGL.
-    ``apogee_closed_m`` is the apogee predicted with the brakes held closed
-    (NaN when the law did not run this cycle).
     """
 
     cycle: int
@@ -331,7 +328,6 @@ class AirbrakesTelemetry:
     vertical_velocity_mps: float
     deployment: float
     predicted_apogee_m: float
-    apogee_closed_m: float
     compute_us: int
     target_apogee_m: float
     opening_altitude_m: float

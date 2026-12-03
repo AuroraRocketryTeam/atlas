@@ -592,7 +592,6 @@ void HilSimulationTask::taskFunction() {
             wire.ab_vertical_velocity_mps = ab.record.vertical_velocity_mps;
             wire.ab_deployment = ab.record.deployment;
             wire.ab_predicted_apogee_m = ab.record.predicted_apogee_m;
-            wire.ab_apogee_closed_m = ab.record.apogee_closed_m;
             wire.ab_compute_us = ab.record.compute_us;
             wire.ab_target_apogee_m = ab.target_apogee_m;
             wire.ab_opening_altitude_m = ab.opening_altitude_m;

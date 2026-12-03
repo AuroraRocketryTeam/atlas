@@ -100,8 +100,8 @@ PAYLOAD_SIZE = struct.calcsize(PAYLOAD_FMT)
 
 # Mirrors fc_command_packet_t; the mock reports no altitude estimate (timestamp 0)
 # and no airbrake controller cycle (cycle 0).
-COMMAND_FMT = "<fBBfBfffI" + "IIIB5fI" + "6fI"
-AIRBRAKES_TELEMETRY_IDLE = ((0, 0, 0, 0) + (0.0,) * 4 + (float("nan"),) + (0,)
+COMMAND_FMT = "<fBBfBfffI" + "IIIB4fI" + "6fI"
+AIRBRAKES_TELEMETRY_IDLE = ((0, 0, 0, 0) + (0.0,) * 4 + (0,)
                             + (0.0,) * 6 + (0,))
 COMMAND_SIZE = struct.calcsize(COMMAND_FMT)
 

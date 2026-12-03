@@ -10,11 +10,12 @@
 #include <cstdio>
 #include "FlightState.hpp"
 #include "airbrakes/AeroTableCsv.hpp"
+#include "airbrakes/AirbrakesController.hpp"
 
 static const char* TAG = "Airbrakes";
 
-// Control-command rate.
-static constexpr uint32_t TASK_PERIOD_MS = 50;
+// Control-command rate, fixed by the controller (its integrator step).
+static constexpr uint32_t TASK_PERIOD_MS = AirbrakesController::kControlPeriodMs;
 
 // The vertical velocity is published by AltitudeTask with every barometer
 // sample (~25 Hz), if it stops changing for this long the estimate is not
@@ -117,6 +118,7 @@ void AirbrakesTask::airbrakes_ctl_law() {
         return;
     }
 
+    AirbrakesController controller;
     {
         // Scoped so the full RuntimeConfig copy does not stay on the stack.
         const RuntimeConfig runtimeConfig = runtime_config_get_flight_snapshot();
@@ -130,14 +132,14 @@ void AirbrakesTask::airbrakes_ctl_law() {
         predictor.prediction_dt_s = cfg.prediction_dt_s;
         predictor.prediction_max_steps = cfg.prediction_max_steps;
         predictor.aero = &aeroTable.table;
-        _controller.setParams(predictor);
-        LOG_INFO(TAG, "opening-scan law: target %.1f m AGL, gate %.1f m AGL",
+        controller.setParams(predictor);
+        LOG_INFO(TAG, "PID law: target %.1f m AGL, gate %.1f m AGL",
                  static_cast<double>(predictor.target_apogee_m),
                  static_cast<double>(predictor.opening_altitude_m));
     }
 
     // Published every cycle for HIL comparison against the simulated truth.
-    const AirbrakesController::Params &activeParams = _controller.params();
+    const AirbrakesController::Params &activeParams = controller.params();
     AirbrakesTelemetry telemetry{};
     telemetry.target_apogee_m = activeParams.target_apogee_m;
     telemetry.opening_altitude_m = activeParams.opening_altitude_m;
@@ -175,7 +177,7 @@ void AirbrakesTask::airbrakes_ctl_law() {
         if (!openingAltitudeReached)
         {
             const float latestAltitude = _rocketModel->getCurrentHeight();
-            if (!(latestAltitude >= _controller.params().opening_altitude_m))
+            if (!(latestAltitude >= controller.params().opening_altitude_m))
             {
                 vTaskDelayUntil(&lastWakeTime, taskPeriod);
                 continue;
@@ -195,13 +197,12 @@ void AirbrakesTask::airbrakes_ctl_law() {
         if (velocityFresh)
         {
             const int64_t start = esp_timer_get_time();
-            out = _controller.computeCommand({altitude, verticalVelocity});
+            out = controller.computeCommand({altitude, verticalVelocity});
             computeUs = static_cast<uint32_t>(esp_timer_get_time() - start);
         }
         else
         {
-            out.armed = false;
-            out.apogee_closed_m = NAN;
+            controller.reset();
         }
 
         if (computeUs > COMPUTE_WARNING_US && !computeWarningIssued)
@@ -227,10 +228,8 @@ void AirbrakesTask::airbrakes_ctl_law() {
         record.deployment = deployment;
         record.cd_cmd = out.cd_cmd;
         record.predicted_apogee_m = out.predicted_apogee_m;
-        record.apogee_closed_m = out.apogee_closed_m;
         record.time_to_apogee_s = out.time_to_apogee_s;
         record.compute_us = computeUs;
-        record.candidates = out.candidates_evaluated;
         record.armed = out.armed;
         record.velocity_fresh = velocityFresh;
         record.timestamp = Utils::millis();

@@ -28,7 +28,6 @@ struct __attribute__((packed)) fc_command_packet_t {
     float ab_vertical_velocity_mps;
     float ab_deployment;                  // 0..1
     float ab_predicted_apogee_m;
-    float ab_apogee_closed_m;             // apogee predicted with the brakes held closed
     uint32_t ab_compute_us;
     // Per-flight controller parameters
     float ab_target_apogee_m;
@@ -41,7 +40,7 @@ struct __attribute__((packed)) fc_command_packet_t {
 };
 
 // Keep in sync with COMMAND_FMT in main/hil/hil_communication.py and mock_manny_fc_server.py.
-static_assert(sizeof(fc_command_packet_t) == 92, "fc_command_packet_t size mismatch");
+static_assert(sizeof(fc_command_packet_t) == 88, "fc_command_packet_t size mismatch");
 
 
 /**
