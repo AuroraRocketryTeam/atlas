@@ -78,10 +78,10 @@ Bugs:
    - Modify the Accelerometer class in `rocketpy/sensors/accelerometer.py`. Patch the `measure()` method with the code present in the `accelerometer_patch.py`.
    - Modify the Sensor class in `rocketpy/sensors/sensor.py`. Make the `cross_axis_matrix` an attribute in order to make it visible outside the `init()` method:
       ```python
-      self.cross_axis_matrix =  [...] # add self.
+      self._cross_axis_matrix =  [...] # add self._
 
       self._total_rotation_sensor_to_body = (
-          self.rotation_sensor_to_body @ self.cross_axis_matrix # add self.
+          self.rotation_sensor_to_body @ self._cross_axis_matrix # add self._
       )
       ```
 
