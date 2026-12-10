@@ -948,6 +948,11 @@ def _plot_estimator_vs_truth(
         true_pressure = 101325.0 * np.power(1.0 - 2.25577e-5 * z_asl, 5.25588)
         pressure_truth_label = "real (ISA approx., old capture)"
     raw_pressure = _as_array(hil_log, "pressure_pa")
+    # Airbrake venting disturbance added by the simulator (absent in old captures).
+    venting_dp = (_as_array(hil_log, "baro_venting_dp_pa")
+                  if len(hil_log.get("baro_venting_dp_pa", [])) == len(sim_time_s) else None)
+    if venting_dp is not None and not np.any(venting_dp != 0.0):
+        venting_dp = None
 
     est_t = estimates[:, 0]
     quantities = (
@@ -970,6 +975,9 @@ def _plot_estimator_vs_truth(
                           label="raw pressure sent to FC")
         ax_value.plot(sim_time_s, truth, color=EST_TRUTH_COLOR, linewidth=1.2,
                       label=pressure_truth_label if is_pressure else "real (simulator)")
+        if is_pressure and venting_dp is not None:
+            ax_value.plot(sim_time_s, truth + venting_dp, color=EST_TRUTH_COLOR, linewidth=1.0,
+                          linestyle="--", label="real + airbrake venting ΔP")
         ax_value.plot(est_t, estimate, color=EST_ESTIMATE_COLOR, linewidth=1.3, label=label)
         if is_pressure:
             # Scale on the useful signals; raw noise may clip at the edges.
@@ -999,6 +1007,171 @@ def _plot_estimator_vs_truth(
         ax_error.grid(True, alpha=0.4)
 
     axes[-1].set_xlabel("Simulation time [s]")
+    fig.tight_layout()
+
+
+# ----------------------------------------------------------------------
+# AIRBRAKE VENTING: CLEAN vs FILTERED vs COMPENSATED ALTITUDE
+# ----------------------------------------------------------------------
+
+VENT_TRUTH_COLOR = "0.1"
+VENT_RAW_COLOR = "0.72"
+VENT_UNCOMPENSATED_COLOR = "C1"
+VENT_IDEAL_COLOR = "C2"
+VENT_FC_COLOR = "C0"
+VENT_DP_COLOR = "C3"
+FC_MEDIAN_MAX_WINDOW = 31  # ALTITUDE_FILTER_MAX_WINDOW in AltitudeTask.hpp
+# AltitudeTask::calculateAltitude exponent: R * L / g with the task's own constants
+FC_ALTITUDE_EXPONENT = 287.05 * 0.0065 / 9.80665
+
+
+def _fc_median(values: np.ndarray, window: int) -> np.ndarray:
+    """FixedMedianFilter over the last ``window`` samples (NaN until it is full)."""
+    out = np.full(len(values), np.nan)
+    for i in range(window - 1, len(values)):
+        out[i] = np.median(values[i - window + 1:i + 1])
+    return out
+
+
+def _fit_fc_altitude_map(pressure_pa: np.ndarray, altitude_m: np.ndarray) -> tuple[float, float]:
+    """Recover the (p0, T0) of the FC hypsometric formula from its own (pressure, altitude) pairs.
+
+    AltitudeTask: h = T0 / L * (1 - (p / p0) ** n). For each candidate T0 the
+    p0 follows from every pair; the T0 whose p0 is most consistent wins.
+    """
+    best = (np.inf, float(pressure_pa[0]), 288.15)
+    for t0 in np.arange(250.0, 330.0, 0.05):
+        ratio = 1.0 - altitude_m * 0.0065 / t0
+        if np.any(ratio <= 0.0):
+            continue
+        log_p0 = np.log(pressure_pa) - np.log(ratio) / FC_ALTITUDE_EXPONENT
+        spread = float(np.std(log_p0))
+        if spread < best[0]:
+            best = (spread, float(np.exp(np.median(log_p0))), float(t0))
+    return best[1], best[2]
+
+
+def _plot_venting_altitude(
+    hil_log: dict[str, list[Any]],
+    metadata: dict[str, Any],
+    estimates: np.ndarray,
+    fsm_events: list[tuple[float, str]],
+) -> None:
+    """Clean (truth) altitude vs what the barometer path makes of it with the airbrake venting disturbance.
+
+    Every FC estimate is stamped with the barometer sample it came from, so the
+    pressure the simulator sent for that sample is known exactly. From those
+    samples the FC median filter is replayed offline, with the window and the
+    pressure-to-altitude reference recovered from the FC's own output:
+
+      * raw: the sent pressure (venting included), no filter;
+      * filtered, uncompensated: what the FC would compute without the compensation;
+      * filtered, ideal compensation: the venting removed exactly (the best
+        any compensation can do with this filter);
+      * FC compensated: what the flight computer actually computed.
+    """
+    sim_time_s = _as_array(hil_log, "sim_time_s")
+    venting_dp = (_as_array(hil_log, "baro_venting_dp_pa")
+                  if len(hil_log.get("baro_venting_dp_pa", [])) == len(sim_time_s) else None)
+    if venting_dp is None or not np.any(venting_dp != 0.0) or len(estimates) < FC_MEDIAN_MAX_WINDOW + 2:
+        return
+
+    z_asl = _as_array(hil_log, "z")
+    elevation_m = _launch_elevation_m(metadata, z_asl)
+    truth_agl = z_asl - elevation_m
+    sent_pressure = _as_array(hil_log, "pressure_pa")
+    levels = (_as_array(hil_log, "airbrakes_applied_level")
+              if len(hil_log.get("airbrakes_applied_level", [])) == len(sim_time_s) else np.zeros_like(sim_time_s))
+
+    # Barometer samples the FC accepted: one per estimate, matched by time.
+    est_t = estimates[:, 0]
+    idx = np.clip(np.searchsorted(sim_time_s, est_t), 1, len(sim_time_s) - 1)
+    idx = np.where(np.abs(sim_time_s[idx - 1] - est_t) < np.abs(sim_time_s[idx] - est_t), idx - 1, idx)
+    matched = np.abs(sim_time_s[idx] - est_t) < 0.011
+    if matched.sum() < FC_MEDIAN_MAX_WINDOW + 2:
+        print("[PLOT] Venting altitude plot skipped: FC estimates do not match the sent samples.")
+        return
+    est = estimates[matched]
+    idx = idx[matched]
+    t = est[:, 0]
+    p_sent = sent_pressure[idx]
+    p_clean = p_sent - venting_dp[idx]
+    level_at = levels[idx]
+
+    # Median window: with the brakes closed the FC filtered pressure is exactly
+    # the median of the sent samples, so pick the window that reproduces it.
+    opened = np.nonzero(level_at > 0.0)[0]
+    first_open = int(opened[0]) if len(opened) else len(t)
+    fit_slice = slice(max(FC_MEDIAN_MAX_WINDOW, first_open - 60), first_open)
+    best_window, best_rms = 1, np.inf
+    for window in range(1, FC_MEDIAN_MAX_WINDOW + 1):
+        rms = float(np.sqrt(np.nanmean((_fc_median(p_sent, window)[fit_slice] - est[fit_slice, 1]) ** 2)))
+        if rms < best_rms:
+            best_window, best_rms = window, rms
+
+    p0, t0 = _fit_fc_altitude_map(est[:, 1], est[:, 2])
+
+    def to_altitude(pressure: np.ndarray) -> np.ndarray:
+        return t0 / 0.0065 * (1.0 - np.power(pressure / p0, FC_ALTITUDE_EXPONENT))
+
+    series = {
+        "raw (sent, venting included)": (to_altitude(p_sent), VENT_RAW_COLOR, "-", 0.7),
+        "filtered, uncompensated (replay)": (to_altitude(_fc_median(p_sent, best_window)), VENT_UNCOMPENSATED_COLOR, "-", 1.3),
+        "filtered, ideal compensation (replay)": (to_altitude(_fc_median(p_clean, best_window)), VENT_IDEAL_COLOR, "--", 1.2),
+        "FC compensated (flight computer)": (est[:, 2], VENT_FC_COLOR, "-", 1.4),
+    }
+    truth_at = np.interp(t, sim_time_s, truth_agl)
+
+    # Window: from just before the brakes first open to just after apogee.
+    t_open = float(t[first_open]) if first_open < len(t) else float(t[0])
+    t_apogee = float(sim_time_s[int(np.argmax(truth_agl))])
+    t_lo, t_hi = t_open - 2.0, t_apogee + 2.0
+    in_view = (t >= t_lo) & (t <= t_hi)
+    log_view = (sim_time_s >= t_lo) & (sim_time_s <= t_hi)
+    braking = in_view & (t <= t_apogee)
+
+    fig, axes = plt.subplots(3, 1, figsize=(13, 11), sharex=True,
+                             gridspec_kw={"height_ratios": [3, 3, 1.4]})
+    ax_alt, ax_err, ax_brake = axes
+
+    ax_alt.plot(sim_time_s[log_view], truth_agl[log_view], color=VENT_TRUTH_COLOR, linewidth=1.6,
+                label="clean altitude (simulator truth)")
+    for label, (values, color, style, width) in series.items():
+        ax_alt.plot(t[in_view], values[in_view], color=color, linestyle=style, linewidth=width, label=label)
+    ax_alt.set_title(f"Altitude AGL: clean vs filtered vs compensated "
+                     f"(FC median window {best_window}, replay rms {best_rms:.2f} Pa)")
+    ax_alt.set_ylabel("[m]")
+
+    ax_err.axhline(0.0, color="0.4", linewidth=0.8)
+    for label, (values, color, style, width) in series.items():
+        error = values - truth_at
+        stats = error[braking & np.isfinite(error)]
+        suffix = (f"  bias {stats.mean():+.1f} m, RMSE {np.sqrt(np.mean(stats ** 2)):.1f} m"
+                  if len(stats) else "")
+        ax_err.plot(t[in_view], error[in_view], color=color, linestyle=style, linewidth=width,
+                    label=label + suffix)
+    ax_err.set_title("Error vs clean altitude (stats from first opening to apogee)")
+    ax_err.set_ylabel("error [m]")
+
+    ax_brake.fill_between(sim_time_s[log_view], levels[log_view] * 100.0, color=AB_APPLIED_COLOR, alpha=0.3,
+                          step="post", label="airbrakes applied")
+    ax_brake.set_ylabel("airbrakes [%]")
+    ax_brake.set_ylim(0, 105)
+    ax_dp = ax_brake.twinx()
+    ax_dp.plot(sim_time_s[log_view], venting_dp[log_view], color=VENT_DP_COLOR, linewidth=0.8,
+               label="venting ΔP added by simulator")
+    ax_dp.set_ylabel("ΔP [Pa]", color=VENT_DP_COLOR)
+    handles = ax_brake.get_legend_handles_labels()
+    handles_dp = ax_dp.get_legend_handles_labels()
+    ax_brake.legend(handles[0] + handles_dp[0], handles[1] + handles_dp[1], loc="upper right", fontsize=8)
+
+    for ax in (ax_alt, ax_err, ax_brake):
+        _mark_fsm_event_lines(ax, fsm_events)
+        ax.grid(True, alpha=0.4)
+    for ax in (ax_alt, ax_err):
+        _set_legend_if_needed(ax, loc="lower right", fontsize=8)
+    ax_brake.set_xlim(t_lo, t_hi)
+    ax_brake.set_xlabel("Simulation time [s]")
     fig.tight_layout()
 
 
@@ -2830,6 +3003,7 @@ def plot_hil_log(
     fc_estimates = _sanitize_fc_estimates(hil_events.get("fc_estimates"))
     if len(fc_estimates) >= 2:
         _plot_estimator_vs_truth(hil_log, metadata, fc_estimates, fsm_events, time_eclipses)
+        _plot_venting_altitude(hil_log, metadata, fc_estimates, fsm_events)
     else:
         print("[PLOT] No FC altitude estimates in this capture (needs firmware that reports them).")
 

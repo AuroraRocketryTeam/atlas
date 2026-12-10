@@ -141,7 +141,55 @@ Useful options:
 python hil_rocketpy.py --rocket fred --sensor-profile clean --sampling-rate 50
 python hil_rocketpy.py --rocket fred --sensor-profile clean --no-startup-reset
 python hil_rocketpy.py --rocket fred --sensor-profile clean --startup-reset-timeout 30
+python hil_rocketpy.py --rocket nemesis --sensor-profile clean --baro-venting-sigma 0.2
+python hil_rocketpy.py --rocket nemesis --sensor-profile clean --no-baro-venting
 ```
+
+### Airbrake venting disturbance on the barometer
+
+CFD shows that open airbrakes create a high-pressure region that reaches the
+barometer vent holes, so the barometer reads above the free-stream static
+pressure (`Aurora_Rocketry_Airbrakes_Venting_Barometer.pdf`). The simulator
+reproduces this by default. On every flight sample it adds
+
+```
+deltaP ~ N(table(level, Mach), sigma * table(level, Mach))
+```
+
+to the barometer pressure sent to the FC, drawn fresh for each sample:
+
+- **The table** is
+  `components/control/src/tasks/airbrakes/airbrakes_baro_venting_dp_table.csv`
+  (Pa; rows are opening %, columns are Mach 0.1–0.9).
+- **The inputs** are the airbrake level RocketPy is applying and the
+  free-stream Mach, wind included.
+- **Outside the table:**
+  - below Mach 0.1, deltaP falls linearly to 0 at Mach 0;
+  - above Mach 0.9, the last column is held and a warning is printed once.
+- **With the brakes closed**, deltaP is exactly 0, so calibration and landed
+  samples are unaffected.
+
+`--baro-venting-sigma` sets sigma (a fraction of the table value; default 0.10)
+and `--no-baro-venting` turns the effect off. Captures log `mach` and
+`baro_venting_dp_pa` per sample plus a `baro_venting` metadata block. The
+estimator plot draws "real + airbrake venting ΔP" in the pressure panel.
+
+`hil_capture.py` also opens an *Altitude AGL: clean vs filtered vs
+compensated* figure covering the coast from just before the brakes first open
+to just after apogee. It shows four series:
+
+- clean altitude, the simulator truth;
+- the raw sent pressure, venting included, converted to altitude;
+- the FC median filter replayed offline on the sent pressure, uncompensated;
+- the same replay with the venting removed exactly (ideal compensation);
+- the FC's own compensated estimate.
+
+The replay recovers the FC's median window and its pressure-to-altitude
+reference from the FC's own output, so the replayed series are exact. Below
+them, an error panel against the clean altitude and the airbrake level with
+the ΔP the simulator added. Judge the compensation against the ideal-
+compensation curve, not against zero: the ideal curve keeps the median filter's
+lag, which no compensation can remove.
 
 The firmware's `HilSimulationTask` accepts fresh readings for both barometers at
 18 Hz in simulated time (`HIL_BAROMETER_RATE_HZ`), for every sensor profile and
