@@ -968,7 +968,8 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
 
     // Read-only summary of the compiled-in Cd table (airbrakes_cd_table.csv).
     // The message text contains no quotes, so it embeds in JSON as is.
-    char aeroSummary[128];
+    // Room for "INVALID: " plus a full AeroTableLoad::error.
+    char aeroSummary[sizeof("INVALID: ") + sizeof(AeroTableLoad::error)];
     const AeroTableLoad &aero = embeddedAeroTable();
     if (aero.ok) {
         const AirbrakesController::AeroTable &t = aero.table;
@@ -977,7 +978,7 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
                  static_cast<double>(t.opening_bp_pct[0]), static_cast<double>(t.opening_bp_pct[t.opening_count - 1]),
                  static_cast<unsigned>(t.mach_count),
                  static_cast<double>(t.mach_bp[0]), static_cast<double>(t.mach_bp[t.mach_count - 1]),
-                 aero.cd_monotonic ? "" : ", Cd decreases with opening somewhere");
+                 aero.monotonic ? "" : ", Cd decreases with opening somewhere");
     } else {
         snprintf(aeroSummary, sizeof(aeroSummary), "INVALID: %s", aero.error);
     }

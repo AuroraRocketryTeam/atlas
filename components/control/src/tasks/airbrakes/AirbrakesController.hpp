@@ -1,5 +1,7 @@
 #pragma once
 
+#include "OpeningMachTable.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -22,8 +24,8 @@
 class AirbrakesController
 {
 public:
-    static constexpr size_t kMaxOpeningBreakpoints = 8;
-    static constexpr size_t kMaxMachBreakpoints = 8;
+    static constexpr size_t kMaxOpeningBreakpoints = OpeningMachTable::kMaxOpeningBreakpoints;
+    static constexpr size_t kMaxMachBreakpoints = OpeningMachTable::kMaxMachBreakpoints;
     
     /** Proportional and Integral gains*/
     static constexpr float kKp = 0.002f;
@@ -35,20 +37,9 @@ public:
     /**
      * @brief Airbrake drag map Cd(opening, Mach), sized at runtime.
      *
-     * Loaded from airbrakes_cd_table.csv (only the first "opening_count" x "mach_count"
-     * entries are used).
+     * Loaded from airbrakes_cd_table.csv; "value" holds Cd indexed [opening][Mach].
      */
-    struct AeroTable
-    {
-        uint8_t opening_count;
-        uint8_t mach_count;
-        /** Opening breakpoints, percent of full travel, strictly increasing. */
-        float opening_bp_pct[kMaxOpeningBreakpoints];
-        /** Mach breakpoints, strictly increasing. */
-        float mach_bp[kMaxMachBreakpoints];
-        /** Drag coefficient indexed [opening][Mach] (rows = opening). */
-        float cd[kMaxOpeningBreakpoints][kMaxMachBreakpoints];
-    };
+    using AeroTable = OpeningMachTable;
 
     /**
      * @brief Constants for one flight, copied from the locked flight snapshot.

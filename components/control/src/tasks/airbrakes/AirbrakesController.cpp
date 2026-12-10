@@ -1,5 +1,6 @@
 #include "AirbrakesController.hpp"
 
+#include "IsaAtmosphere.hpp"
 #include "config.h"
 
 #include <algorithm>
@@ -7,33 +8,14 @@
 
 using AeroTable = AirbrakesController::AeroTable;
 
-/**
- * @brief Find which pair of breakpoints @p value falls between.
- *
- * @p value is first clamped to the table range. Returns the index of the
- * lower breakpoint and sets @p fraction to how far @p value is towards the
- * next one (0 to 1).
- */
-static size_t findSegment(const float *breakpoints, size_t count, float value, float &fraction)
-{
-    const float clamped = std::clamp(value, breakpoints[0], breakpoints[count - 1]);
-    size_t k = 0;
-    while (k + 2 < count && clamped > breakpoints[k + 1])
-    {
-        ++k;
-    }
-    fraction = (clamped - breakpoints[k]) / (breakpoints[k + 1] - breakpoints[k]);
-    return k;
-}
-
 /** Cd(Mach) row at an arbitrary opening (`openingToCdRow`). */
 static void cdRowAtOpening(const AeroTable &aero, float openingPct, float row[])
 {
     float w = 0.0f;
-    const size_t k = findSegment(aero.opening_bp_pct, aero.opening_count, openingPct, w);
+    const size_t k = findTableSegment(aero.opening_bp_pct, aero.opening_count, openingPct, w);
     for (size_t m = 0; m < aero.mach_count; ++m)
     {
-        row[m] = (1.0f - w) * aero.cd[k][m] + w * aero.cd[k + 1][m];
+        row[m] = (1.0f - w) * aero.value[k][m] + w * aero.value[k + 1][m];
     }
 }
 
@@ -41,24 +23,8 @@ static void cdRowAtOpening(const AeroTable &aero, float openingPct, float row[])
 static float cdAtMach(const AeroTable &aero, const float row[], float mach)
 {
     float w = 0.0f;
-    const size_t k = findSegment(aero.mach_bp, aero.mach_count, mach, w);
+    const size_t k = findTableSegment(aero.mach_bp, aero.mach_count, mach, w);
     return (1.0f - w) * row[k] + w * row[k + 1];
-}
-
-/**
- * @brief Simplified ISA troposphere.
- *
- * @param altitudeMslM Geometric altitude above mean sea level, clamped to [0, 11000] m.
- */
-static void isaAtmosphere(float altitudeMslM, float &densityKgm3, float &speedOfSoundMps)
-{
-    constexpr float pressureExponent = GRAVITY / (ISA_GAS_CONSTANT * ISA_LAPSE_RATE_K_PER_M);
-
-    const float h = std::clamp(altitudeMslM, 0.0f, ISA_TROPOPAUSE_M);
-    const float temperatureK = ISA_T0_K - ISA_LAPSE_RATE_K_PER_M * h;
-    const float pressurePa = ISA_P0_PA * std::pow(temperatureK / ISA_T0_K, pressureExponent);
-    densityKgm3 = pressurePa / (ISA_GAS_CONSTANT * temperatureK);
-    speedOfSoundMps = std::sqrt(ISA_GAMMA * ISA_GAS_CONSTANT * temperatureK);
 }
 
 void AirbrakesController::setParams(const Params &params)

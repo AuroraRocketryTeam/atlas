@@ -39,7 +39,7 @@ void logCdTableStatus(RocketLogger &logger, const AeroTableLoad &aero)
     char message[96];
     std::snprintf(message, sizeof(message), "Cd table loaded: %u openings x %u Mach%s",
                     static_cast<unsigned>(aero.table.opening_count), static_cast<unsigned>(aero.table.mach_count),
-                    aero.cd_monotonic ? "" : " (Cd not monotonic in opening)");
+                    aero.monotonic ? "" : " (Cd not monotonic in opening)");
     logger.logInfo(TAG, message);
 }
 
@@ -57,7 +57,7 @@ AirbrakesTask::AirbrakesTask(std::shared_ptr<RocketModel> rocketModel,
     if (aero.ok) {
         LOG_INFO(TAG, "Cd table loaded: %u openings x %u Mach breakpoints%s",
                  static_cast<unsigned>(aero.table.opening_count), static_cast<unsigned>(aero.table.mach_count),
-                 aero.cd_monotonic ? "" : " (warning: Cd decreases with opening somewhere)");
+                 aero.monotonic ? "" : " (warning: Cd decreases with opening somewhere)");
     } else {
         LOG_ERROR(TAG, "Cd table invalid, airbrakes will stay closed: %s", aero.error);
     }

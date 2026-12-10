@@ -1678,8 +1678,23 @@ esp_err_t GroundServicesTask::buildPrelaunchChecklistJson(GroundServicesTask *se
     // leaves the airbrakes disabled, so it blocks ready-for-launch.
     const AeroTableLoad &aero = embeddedAeroTable();
     const char *aero_message = !aero.ok ? aero.error
-                             : aero.cd_monotonic ? "airbrakes_cd_table.csv loaded"
+                             : aero.monotonic ? "airbrakes_cd_table.csv loaded"
                                                  : "airbrakes_cd_table.csv loaded; Cd decreases with opening somewhere, check the table";
+    // The barometer venting table is compiled in too; a malformed file leaves the
+    // barometer uncompensated while the airbrakes are open, so it blocks
+    // ready-for-launch unless the compensation was disabled in menuconfig.
+#ifdef CONFIG_AIRBRAKES_BARO_VENTING_COMPENSATION
+    const OpeningMachTableLoad &venting = embeddedBaroVentingTable();
+    const bool venting_ok = venting.ok;
+    const char *venting_severity = "error";
+    const char *venting_message = !venting.ok ? venting.error
+                                : venting.monotonic ? "airbrakes_baro_venting_dp_table.csv loaded, barometer compensated while airbrakes are open"
+                                                    : "airbrakes_baro_venting_dp_table.csv loaded; deltaP decreases with opening somewhere, check the table";
+#else
+    const bool venting_ok = false;
+    const char *venting_severity = "warning";
+    const char *venting_message = "Compensation disabled in menuconfig: barometer reads high while airbrakes are open";
+#endif
 
     bool all_ok = true;
     size_t offset = 0;
@@ -1689,6 +1704,7 @@ esp_err_t GroundServicesTask::buildPrelaunchChecklistJson(GroundServicesTask *se
 
     if (!appendChecklistItem(body, body_size, &offset, &all_ok, config_valid, "runtime_config_valid", "Runtime config valid", "error", config_valid ? "Runtime config validation passed" : reason)) return ESP_ERR_NO_MEM;
     if (!appendChecklistItem(body, body_size, &offset, &all_ok, aero.ok, "airbrakes_cd_table", "Airbrake Cd table", "error", aero_message)) return ESP_ERR_NO_MEM;
+    if (!appendChecklistItem(body, body_size, &offset, &all_ok, venting_ok, "airbrakes_baro_venting_table", "Barometer venting compensation", venting_severity, venting_message)) return ESP_ERR_NO_MEM;
     if (!appendChecklistItem(body, body_size, &offset, &all_ok, config_unlocked, "config_unlocked", "Config not already locked", "error", config_unlocked ? "Configuration can be locked for flight" : "Configuration is already locked")) return ESP_ERR_NO_MEM;
     if (!appendChecklistItem(body, body_size, &offset, &all_ok, barometer_ready, "barometer_baseline", "Barometer baseline available", "error", barometer_ready ? "Barometer baseline is available" : "Barometer baseline is not ready")) return ESP_ERR_NO_MEM;
     if (!appendChecklistItem(body, body_size, &offset, &all_ok, imu_ready, "imu_calibrated", "IMU calibrated", "error", imu_message)) return ESP_ERR_NO_MEM;
