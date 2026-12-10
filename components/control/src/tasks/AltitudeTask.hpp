@@ -89,6 +89,123 @@ namespace Atmosphere {
     inline constexpr float N_INV         = (AIR_GAS_CONST * TEMP_GRADIENT) / GRAVITY;
 }
 
+inline constexpr float _DEG_TO_RAD = 0.0174532925f;
+
+struct Quaternion {
+    float w ;
+    float x;
+    float y;
+    float z;
+};
+
+struct SensorCalibration {
+    static constexpr int window = 150; // 3s calibration window at 50 Hz
+    int n = 0;
+    float gyro_samples[3] = {};
+    float acc_samples[3] = {};
+
+    void reset() {
+        n = 0;
+        for (uint8_t i = 0; i < 3; i++) gyro_samples[i] = acc_samples[i] = 0.0f;
+    }
+};
+
+/**
+ * @brief Body-to-world attitude (world z up) integrated from the gyro.
+ */
+class Attitude { 
+public:
+    Attitude() : _aligned(false) {
+        _q.w = 1.0f;
+        _q.x = 0.0f;
+        _q.y = 0.0f;
+        _q.z = 0.0f;
+    }
+
+    /**
+    * @brief Pad alignment from an accelerometer reading at rest (reads +g along "up"):
+    *        shortest rotation taking that direction onto world +z. 
+    */
+    void align(float fx, float fy, float fz) {
+        const float f_norm = sqrtf(fx * fx + fy * fy + fz * fz);
+        const float ax = fx / f_norm;
+        const float ay = fy / f_norm;
+        const float az = fz / f_norm;
+
+        const float w = 1 + az;
+        const float q_norm = sqrtf(w * w + ay * ay + ax * ax);
+        
+        if (q_norm < 1.0e-6f) { // updside down
+            _q.w = 0.0f;
+            _q.x = 1.0f;
+            _q.y = 0.0f;
+            _q.z = 0.0f;
+        } else {
+            _q.w = w / q_norm;
+            _q.x = ay / q_norm;
+            _q.y = -ax / q_norm;
+            _q.z = 0.0f; 
+        }
+
+        _aligned = true;
+    }
+
+    void propagate(float wx, float wy, float wz, float dt) {
+        wx -= _bx;
+        wy -= _by;
+        wz -= _bz;
+
+        const float w_norm = sqrtf(wx * wx + wy * wy + wz * wz);
+
+        if (w_norm < 1.0e-9f) return;
+
+        const float half_theta = 0.5f * w_norm * dt;
+
+        const float s = sinf(half_theta);
+        const float c = cosf(half_theta);
+
+        const float ux = s * (wx / w_norm);
+        const float uy = s * (wy / w_norm);
+        const float uz = s * (wz / w_norm);
+
+        Quaternion q;
+        q.w = _q.w * c - _q.x * ux - _q.y * uy - _q.z * uz; 
+        q.x = _q.x * c + _q.w * ux + _q.y * uz - _q.z * uy;
+        q.y = _q.y * c + _q.w * uy + _q.z * ux - _q.x * uz;
+        q.z = _q.z * c + _q.w * uz + _q.x * uy - _q.y * ux;
+
+        const float q_norm = sqrtf(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+
+        _q.w = q.w / q_norm;
+        _q.x = q.x / q_norm;
+        _q.y = q.y / q_norm;
+        _q.z = q.z / q_norm;
+    }
+
+    float bodyToWorldUp(float x, float y, float z) {
+        return 2.0f * (_q.x * _q.z - _q.w * _q.y) * x + 
+               2.0f * (_q.y * _q.z + _q.w * _q.x) * y + 
+               (1.0f - 2.0f * (_q.x * _q.x + _q.y * _q.y)) * z;
+    }
+
+    void setGyroBias(float bx, float by, float bz) {
+        _bx = bx;
+        _by = by;
+        _bz = bz;
+    }
+
+    bool isAligned() const { return _aligned; }
+    Quaternion getQuat() const { return _q; }
+private:
+    Quaternion _q;
+
+    float _bx = 0.0f;
+    float _by = 0.0f;
+    float _bz = 0.0f;
+
+    bool _aligned;
+};
+
 // 3-state Extended Kalman Filter
 // https://kalman-filter.com 
 class ExtKalmanFilter {
@@ -460,10 +577,14 @@ private:
     std::shared_ptr<RocketLogger> _logger;
 
     float _max_altitude_read;
+    bool _launched = false;
+    size_t _consec_launch_detected = 0;
 
     // RTOS-Safe Filters
     FixedMedianFilter<ALTITUDE_FILTER_MAX_WINDOW> pressureFilter;
     ExtKalmanFilter _ekf;
+    Attitude _attitude;
+    SensorCalibration _clb;
     
     // OLS Apogee Detector: 
     // Window, sample rate, and trigger velocity come from RuntimeConfig.

@@ -6,33 +6,13 @@
 #include "RocketLogger.hpp"
 #include "AltitudeData.hpp"
 
-static constexpr uint32_t ALTITUDE_LOG_PERIOD_MS = 5000;
+static constexpr uint32_t ALTITUDE_LOG_PERIOD_MS = 500;
 static constexpr uint32_t ALTITUDE_DIAGNOSTIC_PERIOD_MS = 5000;
 static constexpr uint32_t UNUSUAL_BAROMETER_DT_MS = 75;
 // Flight-recorder diagnostic rate: log every processed altitude sample by default.
 // Increase this value to reduce flash/SPI load without changing estimator behavior.
 static constexpr uint32_t ALTITUDE_LOG_INTERVAL_SAMPLES = 1;
 static_assert(ALTITUDE_LOG_INTERVAL_SAMPLES > 0);
-
-/**
- * @brief World-frame vertical SPECIFIC FORCE (reads +g at rest)
- */
-static float verticalSpecificForce(const IMUData& imu)
-{
-#if AURORA_HIL_ENABLED
-    // f_z = (R(q) f)_z = third row of R(q) . f   (q: RocketPy body-to-inertial, z up)
-    const float w = static_cast<float>(imu.quaternion_w);
-    const float x = static_cast<float>(imu.quaternion_x);
-    const float y = static_cast<float>(imu.quaternion_y);
-    const float z = static_cast<float>(imu.quaternion_z);
-    return 2.0f * (x * z - w * y)          * imu.acceleration_x
-         + 2.0f * (y * z + w * x)          * imu.acceleration_y
-         + (1.0f - 2.0f * (x * x + y * y)) * imu.acceleration_z;
-#else
-    // assume near-vertical flight.
-    return -imu.acceleration_x;
-#endif
-}
 
 void AltitudeTask::taskFunction()
 {
@@ -106,12 +86,64 @@ void AltitudeTask::taskFunction()
                      static_cast<unsigned long>(runtimeConfig.config_revision));
         }
 
+        const bool useEkf = _ekf.isInitialized() && _attitude.isAligned();
+
         IMUData imuData;
         if (_rocketModel->getBNO055Data(imuData) == SensorReadStatus::OK && imuData.timestamp != lastImuTimestamp) {
-            // Timestamps are in ms (sim time in HIL): convert to seconds.
             const float dt = lastImuTimestamp != 0 ? static_cast<float>(imuData.timestamp - lastImuTimestamp) * 1.0e-3f : 0.0f;
             lastImuTimestamp = imuData.timestamp;
-            if (dt > 0.0f) _ekf.predict(verticalSpecificForce(imuData), dt);   // does nothing until initialized
+
+            const float ax = imuData.acceleration_x;
+            const float ay = imuData.acceleration_y;
+            const float az = imuData.acceleration_z;
+
+            const float wx = imuData.angular_velocity_x * _DEG_TO_RAD;
+            const float wy = imuData.angular_velocity_y * _DEG_TO_RAD;
+            const float wz = imuData.angular_velocity_z * _DEG_TO_RAD;            
+
+            _attitude.propagate(wx, wy, wz, dt);
+
+            if (!_launched) {
+                const float f_norm = sqrtf(ax * ax + ay * ay + az * az);
+                // Under 1g acceleration and < 0.1 rad/s rotations
+                const bool still = fabsf(f_norm - GRAVITY) < 1.0f && sqrtf(wx * wx + wy * wy + wz * wz) < 0.1f;
+
+                // Gyro & Accelerometer biases calculations
+                // Fixed window (3 s at 50 Hz)
+                if (still) {
+                    _clb.gyro_samples[0] += wx;
+                    _clb.gyro_samples[1] += wy;
+                    _clb.gyro_samples[2] += wz;
+
+                    _clb.acc_samples[0] += ax;
+                    _clb.acc_samples[1] += ay;
+                    _clb.acc_samples[2] += az;
+
+                    if (++_clb.n == _clb.window) {
+                        const float inv = 1.0f / SensorCalibration::window;
+                        const float fx = _clb.acc_samples[0] * inv;
+                        const float fy = _clb.acc_samples[1] * inv;
+                        const float fz = _clb.acc_samples[2] * inv;
+
+                        _attitude.setGyroBias(_clb.gyro_samples[0] * inv, _clb.gyro_samples[1] * inv, _clb.gyro_samples[2] * inv);
+                        _attitude.align(fx, fy, fz);
+
+                        _clb.reset();
+                    }
+                } else {
+                    _clb.reset();
+                }
+
+                if (f_norm - GRAVITY > runtimeConfig.flight.liftoff_accel_threshold_mps2) {
+                    if (++_consec_launch_detected >= 3) _launched = true;
+                } else {
+                    _consec_launch_detected = 0;
+                }
+            }
+
+            if (dt > 0.0f && useEkf) {
+                _ekf.predict(_attitude.bodyToWorldUp(ax, ay, az), dt);
+            } 
         }
 
         PressureSensorData baroData;
@@ -146,7 +178,7 @@ void AltitudeTask::taskFunction()
                           runtimeConfig.kalman.P0_h, runtimeConfig.kalman.P0_v, runtimeConfig.kalman.P0_bias,
                           runtimeConfig.kalman.sigma_acc, runtimeConfig.kalman.sigma_baro, runtimeConfig.kalman.sigma_bias);
                 LOG_INFO("AltitudeTask", "EKF initialized: h0=%.2f m pRef=%.1f Pa tRef=%.2f K", _ekf.getEstimatedAltitude(), pRef, tRef);
-            } else {
+            } else if (useEkf) {
                 _ekf.update(baroData.pressure, ExtKalmanFilter::NIS_GATE);
             }
         }
@@ -195,7 +227,6 @@ void AltitudeTask::taskFunction()
         }
 
         // Update Model: publish the EKF state once per barometer sample 
-        const bool useEkf = _ekf.isInitialized();
         const float olsVelocity = apogeeDetector.getVelocity();
         const float publishedAltitude = useEkf ? _ekf.getEstimatedAltitude() : currentAltitude;
         float currentVelocity = useEkf ? _ekf.getEstimatedVelocity() : olsVelocity;
@@ -223,7 +254,7 @@ void AltitudeTask::taskFunction()
         LOG_EVERY_MS(ALTITUDE_LOG_PERIOD_MS, INFO, "AltitudeTask",
                      "EKF h=%0.2f m v=%0.2f m/s b=%0.3f m/s^2 nis=%0.2f fz=%0.2f | OLS h=%0.2f v=%0.2f",
                      _ekf.getEstimatedAltitude(), _ekf.getEstimatedVelocity(), _ekf.getEstimatedBias(),
-                     _ekf.lastNis(), verticalSpecificForce(imuData), currentAltitude, olsVelocity);
+                     _ekf.lastNis(), _attitude.bodyToWorldUp(imuData.acceleration_x, imuData.acceleration_y, imuData.acceleration_z), currentAltitude, olsVelocity);
 
         const uint32_t sampleAgeMs = Utils::millis() - baroData.timestamp;
         LOG_EVERY_MS(ALTITUDE_DIAGNOSTIC_PERIOD_MS, INFO, "AltitudeTask", "Baro timing: dt=%lu ms age=%lu ms Vz=%0.2f m/s%s",
@@ -243,6 +274,9 @@ void AltitudeTask::onTaskStart()
     pressureFilter.reset();
     apogeeDetector.reset();
     _ekf = ExtKalmanFilter{};   // re-initialized lazily
+    _attitude = Attitude{};
+    _launched = false;
+    _consec_launch_detected = 0;
     _max_altitude_read = -1000.0f;
     LOG_INFO("AltitudeTask", "State reset for new run");
 }
