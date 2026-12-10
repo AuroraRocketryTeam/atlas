@@ -213,14 +213,13 @@ private:
 class AltitudeTask : public BaseTask
 {
 public:
+    /**
+     * Parses the embedded airbrake venting table here, at boot, so a bad CSV
+     * shows up in the boot log and the parse runs on the large main-task stack
+     * instead of the altitude task's.
+     */
     AltitudeTask(std::shared_ptr<RocketModel> rocketModel,
-                 std::shared_ptr<RocketLogger> logger)
-        : BaseTask("AltitudeTask"),
-          _rocketModel(rocketModel),
-          _logger(logger),
-          _max_altitude_read(-1000.0f)
-    {
-    }
+                 std::shared_ptr<RocketLogger> logger);
 
     void taskFunction() override;
 
