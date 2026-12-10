@@ -113,6 +113,8 @@ hil_events = {
     "fsm_state": [],
     "time_eclipses": [],
     "rocketpy_apogee": [],
+    "fc_estimates": [],
+    "airbrakes_telemetry": [],
 }
 
 hil_log = {
@@ -140,10 +142,18 @@ hil_log = {
     "accel_y_m_s2": [],
     "accel_z_m_s2": [],
     "pressure_pa": [],
+    "true_pressure_pa": [],
     "temperature_k": [],
     "latitude_deg": [],
     "longitude_deg": [],
     "altitude_m": [],
+
+    # actuator state RocketPy actually applied at this sample
+    "airbrakes_applied_level": [],
+
+    # free-stream Mach and the airbrake venting disturbance added to pressure_pa
+    "mach": [],
+    "baro_venting_dp_pa": [],
 }
 
 
@@ -161,6 +171,13 @@ def positive_int(value):
     parsed = int(value)
     if parsed <= 0:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def non_negative_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
     return parsed
 
 
@@ -183,9 +200,9 @@ parser.add_argument(
     "--sensor-profile",
     required=True,
     help=(
-        "Exact sensor profile name from Sensors._profiles. "
-        "Examples: --sensor-profile clean, --sensor-profile noisy, "
-        "--sensor-profile very_noisy."
+        "Exact sensor profile name from Sensors._profiles in the rocket config. "
+        "Every bundled config provides: clean, noisy, very_noisy, realistic_noise "
+        "(noise calibrated from real flight data at 50 Hz; keep --sampling-rate 50)."
     ),
 )
 parser.add_argument(
@@ -199,6 +216,23 @@ parser.add_argument(
     default=20,
     help="Seconds to wait for the FC TCP server after startup reset. Default: 20.",
 )
+parser.add_argument(
+    "--no-baro-venting",
+    action="store_true",
+    help=(
+        "Do not add the airbrake venting pressure disturbance (CFD deltaP table) "
+        "to the barometer pressure sent to the FC."
+    ),
+)
+parser.add_argument(
+    "--baro-venting-sigma",
+    type=non_negative_float,
+    default=0.10,
+    help=(
+        "Standard deviation of the venting disturbance as a fraction of its table "
+        "mean: each sample adds deltaP ~ N(table, sigma * table). Default: 0.10."
+    ),
+)
 
 args = parser.parse_args()
 
@@ -207,6 +241,8 @@ sampling_rate = args.sampling_rate
 requested_sensor_profile_name = args.sensor_profile
 startup_reset_enabled = not args.no_startup_reset
 startup_reset_timeout_s = args.startup_reset_timeout
+baro_venting_enabled = not args.no_baro_venting
+baro_venting_sigma_rel = args.baro_venting_sigma
 
 CONFIG_DIR = BASE_DIR / "config" / rocket_model
 CONFIG_PATH = CONFIG_DIR / f"{rocket_model}_rocketpy_config.jsonc"
@@ -406,6 +442,10 @@ for prepared_sensor in prepared_sensor_configs:
     selected_sensor_metadata[prepared_sensor.sensor_type] = sensor_metadata
 
 print(f"Sensors... READY ({selected_sensor_profile_name})")
+if baro_venting_enabled:
+    print(f"Barometer airbrake venting... ON (deltaP ~ N(table, {baro_venting_sigma_rel:.0%} of table))")
+else:
+    print("Barometer airbrake venting... OFF (--no-baro-venting)")
 
 # ----------------------------------------------------------------------
 # COMMAND HANDLERS AND TELEMETRY STREAMING
@@ -449,6 +489,75 @@ def on_set_air_brakes(command_sim_time_s, deployment_level):
             print("[E]: time mismatch, overwriting with old values new stuff.")
 
 
+_last_fc_estimate_timestamp_ms = 0
+
+
+def on_fc_estimate(estimate):
+    """Record each new FC altitude estimate (replies repeat it until the next baro sample)."""
+    global _last_fc_estimate_timestamp_ms
+
+    if estimate.timestamp_ms == 0 or estimate.timestamp_ms == _last_fc_estimate_timestamp_ms:
+        return
+    _last_fc_estimate_timestamp_ms = estimate.timestamp_ms
+
+    fc_time_s = estimate.timestamp_ms / 1000.0
+    if PREFLIGHT_ECLIPSED_DURATION_S > 0.0 and PREFLIGHT_DURATION_S <= fc_time_s < PREFLIGHT_FC_DURATION_S:
+        return
+
+    with command_state.lock:
+        hil_events["fc_estimates"].append([
+            compact_hil_time(fc_time_s),
+            float(estimate.filtered_pressure_pa),
+            float(estimate.altitude_m),
+            float(estimate.vertical_velocity_mps),
+        ])
+
+
+_last_airbrakes_cycle = 0
+# Parameters the FC controller reported last (constant for a flight), for the capture metadata.
+latest_airbrakes_controller_params = None
+
+
+def on_airbrakes_telemetry(telemetry):
+    """Record each new airbrake control cycle (replies repeat it until the next cycle)."""
+    global _last_airbrakes_cycle, latest_airbrakes_controller_params
+
+    if telemetry.cycle == 0 or telemetry.cycle == _last_airbrakes_cycle:
+        return
+    _last_airbrakes_cycle = telemetry.cycle
+
+    fc_time_s = telemetry.timestamp_ms / 1000.0
+    if PREFLIGHT_ECLIPSED_DURATION_S > 0.0 and PREFLIGHT_DURATION_S <= fc_time_s < PREFLIGHT_FC_DURATION_S:
+        return
+
+    def finite_or_none(value):
+        value = float(value)
+        return value if math.isfinite(value) else None
+
+    with command_state.lock:
+        latest_airbrakes_controller_params = {
+            "target_apogee_m": float(telemetry.target_apogee_m),
+            "opening_altitude_m": float(telemetry.opening_altitude_m),
+            "dry_mass_kg": float(telemetry.dry_mass_kg),
+            "reference_area_m2": float(telemetry.reference_area_m2),
+            "launch_site_altitude_m": float(telemetry.launch_site_altitude_m),
+            "prediction_dt_s": float(telemetry.prediction_dt_s),
+            "prediction_max_steps": int(telemetry.prediction_max_steps),
+        }
+        hil_events["airbrakes_telemetry"].append({
+            "time_s": compact_hil_time(fc_time_s),
+            "velocity_time_s": compact_hil_time(telemetry.velocity_timestamp_ms / 1000.0),
+            "cycle": int(telemetry.cycle),
+            "armed": bool(telemetry.armed),
+            "velocity_fresh": bool(telemetry.velocity_fresh),
+            "altitude_m": float(telemetry.altitude_m),
+            "vertical_velocity_mps": float(telemetry.vertical_velocity_mps),
+            "deployment": float(telemetry.deployment),
+            "predicted_apogee_m": float(telemetry.predicted_apogee_m),
+            "compute_us": int(telemetry.compute_us),
+        })
+
+
 def on_fsm_state(command_sim_time_s, fsm_state):
     name = hil_communication.fsm_state_name(fsm_state)
 
@@ -469,15 +578,97 @@ def on_fsm_state(command_sim_time_s, fsm_state):
         command_state.fsm_response_condition.notify_all()
 
 
+AIRBRAKES_TABLE_DIR = (
+    Path(__file__).resolve().parents[2]
+    / "components" / "control" / "src" / "tasks" / "airbrakes"
+)
+# Airbrake aero table Cd[opening][Mach]
+AIRBRAKES_CD_TABLE_CSV = AIRBRAKES_TABLE_DIR / "airbrakes_cd_table.csv"
+# Barometer venting disturbance deltaP[opening][Mach] in Pa
+AIRBRAKES_BARO_VENTING_CSV = AIRBRAKES_TABLE_DIR / "airbrakes_baro_venting_dp_table.csv"
+
+
+def load_opening_mach_table(path):
+    """Parse an airbrake CSV table: header = label + Mach breakpoints, rows = opening % + one value per Mach."""
+    rows = []
+    with open(path, encoding="utf-8") as csv_file:
+        for line in csv_file:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                rows.append([cell.strip() for cell in line.split(",")])
+    mach_bp = np.array([float(cell) for cell in rows[0][1:]])
+    opening_bp = np.array([float(row[0]) for row in rows[1:]])
+    table = np.array([[float(cell) for cell in row[1:]] for row in rows[1:]])
+    if table.shape != (len(opening_bp), len(mach_bp)):
+        raise ValueError(f"{path}: every row needs one value per Mach breakpoint")
+    if np.any(np.diff(mach_bp) <= 0) or np.any(np.diff(opening_bp) <= 0):
+        raise ValueError(f"{path}: Mach and opening breakpoints must be strictly increasing")
+    return opening_bp, mach_bp, table
+
+
+AIRBRAKES_OPENING_BP_PCT, AIRBRAKES_MACH_BP, AIRBRAKES_CD_TABLE = load_opening_mach_table(AIRBRAKES_CD_TABLE_CSV)
+
+VENTING_OPENING_BP_PCT, VENTING_MACH_BP, VENTING_DP_TABLE_PA = load_opening_mach_table(AIRBRAKES_BARO_VENTING_CSV)
+if VENTING_MACH_BP[0] > 0.0:
+    # The disturbance scales with dynamic pressure, so it vanishes at zero
+    # airspeed: below the first breakpoint, fall linearly to 0 at Mach 0.
+    VENTING_MACH_BP = np.concatenate(([0.0], VENTING_MACH_BP))
+    VENTING_DP_TABLE_PA = np.hstack((np.zeros((VENTING_DP_TABLE_PA.shape[0], 1)), VENTING_DP_TABLE_PA))
+_venting_mach_warning_issued = False
+
+
+def baro_venting_mean_dp_pa(level, mach):
+    """Mean venting deltaP [Pa] at this airbrake level (0..1) and free-stream Mach.
+
+    Bilinear in the table; above the last Mach breakpoint the last column is
+    held (as in the firmware Cd lookup).
+    """
+    global _venting_mach_warning_issued
+    opening_pct = float(np.clip(level, 0.0, 1.0)) * 100.0
+    if opening_pct <= 0.0:
+        return 0.0
+    if mach > VENTING_MACH_BP[-1] and not _venting_mach_warning_issued:
+        _venting_mach_warning_issued = True
+        print(f"[VENTING] WARNING: Mach {mach:.3f} above the deltaP table "
+              f"(max {VENTING_MACH_BP[-1]:.2f}); holding the last column")
+    dp_vs_opening = [np.interp(mach, VENTING_MACH_BP, row) for row in VENTING_DP_TABLE_PA]
+    return float(np.interp(opening_pct, VENTING_OPENING_BP_PCT, dp_vs_opening))
+
+
+def sample_baro_venting_dp_pa(level, mach):
+    """One venting deltaP draw [Pa]: N(table mean, sigma_rel * table mean), 0 when closed."""
+    mean_dp_pa = baro_venting_mean_dp_pa(level, mach)
+    if mean_dp_pa <= 0.0:
+        return 0.0
+    return float(np.random.normal(mean_dp_pa, baro_venting_sigma_rel * mean_dp_pa))
+
+
 def airbrakes_drag_function(level, mach):
-    base_drag_added = 0.5
-    return base_drag_added * level
+    """Drag the airbrakes add on top of the rocket's own (closed-brake) drag.
+
+    RocketPy adds this to the rocket's drag curve, so only the increment over
+    the table's closed row is returned. Inputs are clamped to the table, like
+    the firmware lookup.
+    """
+    opening_pct = float(np.clip(level, 0.0, 1.0)) * 100.0
+    cd_vs_opening = [np.interp(mach, AIRBRAKES_MACH_BP, row) for row in AIRBRAKES_CD_TABLE]
+    cd = np.interp(opening_pct, AIRBRAKES_OPENING_BP_PCT, cd_vs_opening)
+
+    print("USING CD:", cd)
+    
+    return float(cd - cd_vs_opening[0])
+
+
+# Deployment level RocketPy is applying right now (after its clamp), logged per sample.
+applied_airbrakes_level = 0.0
 
 
 def airbrakes_controller(controller_time_s, sampling_rate, state_vector, state_history, observed_variables, interactive_objects):
+    global applied_airbrakes_level
     airbrake = interactive_objects
     with command_state.lock:
         airbrake.deployment_level = command_state.airbrakes_lvl
+    applied_airbrakes_level = float(airbrake.deployment_level)
     return airbrake
 
 seq = 0
@@ -548,6 +739,9 @@ def append_hil_log_sample(
     omega1=0.0,
     omega2=0.0,
     omega3=0.0,
+    airbrakes_applied_level=0.0,
+    mach=0.0,
+    baro_venting_dp_pa=0.0,
 ):
     """
     Log one HIL packet that was actually queued/sent to the FC.
@@ -584,11 +778,16 @@ def append_hil_log_sample(
     hil_log["accel_z_m_s2"].append(accel_z_m_s2)
 
     hil_log["pressure_pa"].append(pressure_pa)
+    hil_log["true_pressure_pa"].append(environment_pressure_at_asl_m(z))
     hil_log["temperature_k"].append(temperature_k)
 
     hil_log["latitude_deg"].append(latitude_deg)
     hil_log["longitude_deg"].append(longitude_deg)
     hil_log["altitude_m"].append(altitude_m)
+
+    hil_log["airbrakes_applied_level"].append(airbrakes_applied_level)
+    hil_log["mach"].append(mach)
+    hil_log["baro_venting_dp_pa"].append(baro_venting_dp_pa)
 
 def enqueue_data(rocketpy_time_s, state, sensors):
     global seq
@@ -648,6 +847,13 @@ def enqueue_data(rocketpy_time_s, state, sensors):
     else:
         temperature_k = environment_temperature_at_asl_m(altitude_m) # since altitude_m could be noisy, also the temperature will be noisy.
 
+    # Airbrake venting: open brakes raise the pressure at the barometer vent holes
+    mach = freestream_mach(z, vx, vy, vz)
+    baro_venting_dp_pa = 0.0
+    if baro_venting_enabled:
+        baro_venting_dp_pa = sample_baro_venting_dp_pa(applied_airbrakes_level, mach)
+        pressure_pa += baro_venting_dp_pa
+
     # Build and send the payload to the FC
     payload = hil_communication.build_sim_input_payload(
         sequence_number=seq,
@@ -682,6 +888,9 @@ def enqueue_data(rocketpy_time_s, state, sensors):
         vx=vx, vy=vy, vz=vz, 
         e0=e0, e1=e1, e2=e2, e3=e3,
         omega1=omega1, omega2=omega2, omega3=omega3,
+        airbrakes_applied_level=applied_airbrakes_level,
+        mach=mach,
+        baro_venting_dp_pa=baro_venting_dp_pa,
     )
 
     # Update only after the packet has actually been queued and logged.
@@ -713,6 +922,19 @@ def environment_pressure_at_asl_m(altitude_asl_m):
         raise RuntimeError(
             f"RocketPy Environment.pressure failed at altitude_asl_m={altitude_asl_m!r}"
         ) from exc
+
+
+def freestream_mach(z_asl_m, vx, vy, vz):
+    """Free-stream Mach from the RocketPy truth state, wind included (as Flight.u_dot does)."""
+    try:
+        airspeed_x = float(env.wind_velocity_x(z_asl_m)) - vx
+        airspeed_y = float(env.wind_velocity_y(z_asl_m)) - vy
+        speed_of_sound = float(env.speed_of_sound(z_asl_m))
+    except Exception as exc:
+        raise RuntimeError(
+            f"RocketPy Environment wind/speed of sound failed at altitude_asl_m={z_asl_m!r}"
+        ) from exc
+    return math.sqrt(airspeed_x ** 2 + airspeed_y ** 2 + vz ** 2) / speed_of_sound
 
 
 def environment_temperature_at_asl_m(altitude_asl_m):
@@ -1270,6 +1492,21 @@ def run_preflight_calibration(mailbox, rate_hz):
             (compact_hil_time(event_time_s), state)
             for event_time_s, state in hil_events["fsm_state"]
         ]
+        # Estimates recorded so far still carry raw FC time (the eclipse length
+        # was unknown until now): drop the Ground Services ones, compact the rest.
+        with command_state.lock:
+            hil_events["fc_estimates"] = [
+                [compact_hil_time(event_time_s), *values]
+                for event_time_s, *values in hil_events["fc_estimates"]
+                if not (PREFLIGHT_DURATION_S <= event_time_s < PREFLIGHT_FC_DURATION_S)
+            ]
+            hil_events["airbrakes_telemetry"] = [
+                {**row,
+                 "time_s": compact_hil_time(row["time_s"]),
+                 "velocity_time_s": compact_hil_time(row["velocity_time_s"])}
+                for row in hil_events["airbrakes_telemetry"]
+                if not (PREFLIGHT_DURATION_S <= row["time_s"] < PREFLIGHT_FC_DURATION_S)
+            ]
 
     print(
         "[PREFLIGHT] FC reported READY_FOR_LAUNCH after "
@@ -1342,9 +1579,20 @@ def run_postflight_recovery(mailbox, rate_hz):
         )
         previous_response_id = command_state.get_fsm_response_id()
         mailbox.put(payload)
-        fsm_state, fsm_name = command_state.wait_for_fsm_response(
-            previous_response_id, fc_time_s
-        )
+        try:
+            fsm_state, fsm_name = command_state.wait_for_fsm_response(
+                previous_response_id, fc_time_s
+            )
+        except TimeoutError:
+            # If the FC RECOVERED replay is lost, keeps the capture instead of aborting the whole run
+            with command_state.lock:
+                last_state = command_state.fsm_state
+            if last_state != hil_communication.FSM_STATE_LANDING:
+                raise
+            print(f"[POSTFLIGHT] Warning: FC stopped responding in LANDING at "
+                  f"hil_sim_time={fc_time_s:.3f}s; its final RECOVERED reply was "
+                  "probably lost when it rebooted. Ending the run without it.")
+            return sample_index
 
         append_hil_log_sample(
             seq_value=seq,
@@ -1374,6 +1622,8 @@ handlers_dict = {
     "on_open_main": on_open_main,
     "on_set_air_brakes": on_set_air_brakes,
     "on_fsm_state": on_fsm_state,
+    "on_fc_estimate": on_fc_estimate,
+    "on_airbrakes_telemetry": on_airbrakes_telemetry,
 }
 handlers = hil_communication.CommandHandlers(**handlers_dict)
 
@@ -1425,6 +1675,50 @@ else:
 # ----------------------------------------------------------------------
 # BUILD CAPTURE METADATA
 # ----------------------------------------------------------------------
+def build_airbrakes_truth_model(flight):
+    """Tables of what RocketPy simulates during the coast (atmosphere, wind,
+    drag, mass), so the airbrake controller analysis can run its reference
+    predictor from a saved capture without RocketPy."""
+    elevation_m = require_environment_float("elevation")
+    apogee_agl_m = float(flight.apogee) - elevation_m
+    top_m = elevation_m + max(2.0 * apogee_agl_m, 1000.0)
+    altitude_asl_m = np.arange(elevation_m, top_m + 10.0, 10.0)
+
+    def sample(function, xs):
+        return [float(function.get_value_opt(float(x))) for x in xs]
+
+    mach_grid = np.round(np.arange(0.0, 2.0001, 0.01), 4)
+    burn_out_time_s = float(motor.burn_out_time)
+    airbrakes_reference_area_m2 = next(
+        (float(brake.reference_area) for brake in getattr(rocket, "air_brakes", [])),
+        float(rocket.area),
+    )
+    return {
+        "elevation_m": elevation_m,
+        "altitude_asl_m": altitude_asl_m.tolist(),
+        "density_kg_m3": sample(env.density, altitude_asl_m),
+        "speed_of_sound_m_s": sample(env.speed_of_sound, altitude_asl_m),
+        "wind_x_m_s": sample(env.wind_velocity_x, altitude_asl_m),
+        "wind_y_m_s": sample(env.wind_velocity_y, altitude_asl_m),
+        "gravity_m_s2": sample(env.gravity, altitude_asl_m),
+        "mach_grid": mach_grid.tolist(),
+        "body_cd_power_off": sample(rocket.power_off_drag, mach_grid),
+        "burnout_mass_kg": float(rocket.total_mass.get_value_opt(burn_out_time_s + 0.1)),
+        "reference_area_m2": float(rocket.area),
+        "airbrakes_reference_area_m2": airbrakes_reference_area_m2,
+        "burn_out_rocketpy_time_s": burn_out_time_s,
+        "burn_out_capture_time_s": PREFLIGHT_DURATION_S + burn_out_time_s,
+        "airbrakes_opening_bp_pct": AIRBRAKES_OPENING_BP_PCT.tolist(),
+        "airbrakes_mach_bp": AIRBRAKES_MACH_BP.tolist(),
+        "airbrakes_cd_table": AIRBRAKES_CD_TABLE.tolist(),
+        "notes": (
+            "Coast physics RocketPy simulates: drag = 0.5 rho |V_air|^2 (A Cd_body(M) "
+            "+ A_brake (Cd_table(level, M) - Cd_table(0, M))), mass constant after burnout. "
+            "Altitudes ASL; wind/density/speed of sound from the configured Environment."
+        ),
+    }
+
+
 def build_capture_metadata():
     flight_args = prepare_rocketpy_kwargs(require_config_section(cfg, "Flight"), CONFIG_DIR)
 
@@ -1455,6 +1749,17 @@ def build_capture_metadata():
         "ground_services_eclipsed_duration_s": PREFLIGHT_ECLIPSED_DURATION_S,
         "postflight_stationary_samples": postflight_samples,
         "postflight_stationary_duration_s": postflight_samples / sampling_rate,
+        "airbrakes_controller_params": latest_airbrakes_controller_params,
+        "airbrakes_truth_model": airbrakes_truth_model,
+        "baro_venting": {
+            "enabled": baro_venting_enabled,
+            "sigma_rel": baro_venting_sigma_rel,
+            "model": "pressure_pa += N(dp_table(level, mach), sigma_rel * dp_table(level, mach)) per sample",
+            "table_csv": str(AIRBRAKES_BARO_VENTING_CSV),
+            "opening_bp_pct": VENTING_OPENING_BP_PCT.tolist(),
+            "mach_bp": VENTING_MACH_BP.tolist(),
+            "dp_table_pa": VENTING_DP_TABLE_PA.tolist(),
+        },
         "notes": (
             "HIL payload stream sent to ESP32 flight controller. "
             "A startup reset is sent before calibration unless disabled. "
@@ -1478,6 +1783,7 @@ def build_capture_metadata():
 # ----------------------------------------------------------------------
 capture_file = create_capture_file(BASE_DIR / "hil_captures")
 postflight_samples = 0
+airbrakes_truth_model = None
 
 try:
     run_preflight_calibration(
@@ -1504,6 +1810,11 @@ try:
         f"capture_time={apogee_event['time_s']:.3f}s, "
         f"altitude={apogee_event['z']:.2f}m"
     )
+
+    try:
+        airbrakes_truth_model = build_airbrakes_truth_model(test_flight)
+    except Exception as exc:  # analysis aid only: never lose the capture over it
+        print(f"[WARN] Airbrakes truth model not captured: {exc}")
 
     print("Flight... COMPLETED; waiting for FC recovery")
     postflight_samples = run_postflight_recovery(mailbox, sampling_rate)

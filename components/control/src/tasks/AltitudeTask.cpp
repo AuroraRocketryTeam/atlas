@@ -5,6 +5,15 @@
 #include "RuntimeConfig.hpp"
 #include "RocketLogger.hpp"
 #include "AltitudeData.hpp"
+#include "airbrakes/AeroTableCsv.hpp"
+#include "airbrakes/BaroVentingCompensation.hpp"
+#include "sdkconfig.h"
+
+#ifdef CONFIG_AIRBRAKES_BARO_VENTING_COMPENSATION
+static constexpr bool BARO_VENTING_COMPENSATION_ENABLED = true;
+#else
+static constexpr bool BARO_VENTING_COMPENSATION_ENABLED = false;
+#endif
 
 static constexpr uint32_t ALTITUDE_LOG_PERIOD_MS = 500;
 static constexpr uint32_t ALTITUDE_DIAGNOSTIC_PERIOD_MS = 5000;
@@ -13,6 +22,22 @@ static constexpr uint32_t UNUSUAL_BAROMETER_DT_MS = 75;
 // Increase this value to reduce flash/SPI load without changing estimator behavior.
 static constexpr uint32_t ALTITUDE_LOG_INTERVAL_SAMPLES = 1;
 static_assert(ALTITUDE_LOG_INTERVAL_SAMPLES > 0);
+
+AltitudeTask::AltitudeTask(std::shared_ptr<RocketModel> rocketModel,
+                           std::shared_ptr<RocketLogger> logger)
+    : BaseTask("AltitudeTask"),
+      _rocketModel(rocketModel),
+      _logger(logger),
+      _max_altitude_read(-1000.0f)
+{
+    if (BARO_VENTING_COMPENSATION_ENABLED) {
+        const OpeningMachTableLoad &venting = embeddedBaroVentingTable();
+        if (!venting.ok) {
+            LOG_ERROR("AltitudeTask", "Airbrake venting table invalid, barometer will not be compensated: %s",
+                      venting.error);
+        }
+    }
+}
 
 void AltitudeTask::taskFunction()
 {
@@ -29,8 +54,28 @@ void AltitudeTask::taskFunction()
     
     // Baseline for the slew rate limiter
     float lastValidPressure = -1.0f;
-
     uint32_t lastImuTimestamp = 0;
+
+    // Airbrake venting compensation: the CFD deltaP table, or nullptr when the
+    // compensation is disabled in menuconfig or the embedded table is invalid
+    // (the pre-launch checklist blocks ready-for-launch in the latter case).
+    const OpeningMachTable *ventingTable = nullptr;
+    if (BARO_VENTING_COMPENSATION_ENABLED) {
+        const OpeningMachTableLoad &venting = embeddedBaroVentingTable();
+        if (venting.ok) {
+            ventingTable = &venting.table;
+            LOG_INFO("AltitudeTask", "Airbrake venting compensation active (%u openings x %u Mach)",
+                     static_cast<unsigned>(venting.table.opening_count),
+                     static_cast<unsigned>(venting.table.mach_count));
+        } else {
+            LOG_ERROR("AltitudeTask", "Airbrake venting compensation disabled, table invalid: %s", venting.error);
+            if (_logger) _logger->logError("AltitudeTask", venting.error);
+        }
+    } else {
+        LOG_WARNING("AltitudeTask", "Airbrake venting compensation disabled in menuconfig");
+    }
+    // Altitude of the previous sample, for the speed of sound of the Mach estimate.
+    float lastAltitudeAglM = 0.0f;
 
     while (running)
     {
@@ -187,6 +232,21 @@ void AltitudeTask::taskFunction()
         lastTimestamp = baroData.timestamp;
         float rawPressure = baroData.pressure;
 
+        // Remove the airbrake venting disturbance before the slew limiter and the
+        // median filter see the sample: P_corrected = P_meas - deltaP_hat(M_hat, opening).
+        // The opening is the commanded one (the servo position is not measured) and
+        // the Mach comes from the previous OLS fit, |vz| over the ISA speed of sound.
+        float ventingDpPa = 0.0f;
+        if (ventingTable != nullptr) {
+            const float openingPct = std::clamp(_rocketModel->getCommand().getAirbrakes(), 0.0f, 1.0f) * 100.0f;
+            if (openingPct > 0.0f && apogeeDetector.isReady()) {
+                const float mach = estimateMach(apogeeDetector.getVelocity(),
+                                                lastAltitudeAglM + runtimeConfig.mission.launch_site_altitude_m);
+                ventingDpPa = estimateBaroVentingDpPa(*ventingTable, openingPct, mach);
+                rawPressure -= ventingDpPa;
+            }
+        }
+
         // Clamp by elapsed time so a delayed SPI sample retains its legitimate pressure change.
         if (lastValidPressure < 0.0f) {
             lastValidPressure = rawPressure;
@@ -219,6 +279,8 @@ void AltitudeTask::taskFunction()
             currentAltitude = calculateAltitude(filteredPressure, seaLevelPressurePa) - runtimeConfig.mission.launch_site_altitude_m;
         }
 
+        lastAltitudeAglM = currentAltitude;
+
         // Apogee & Trend Detection
         updateRisingTrend(currentAltitude, baroData.timestamp);
         
@@ -232,7 +294,17 @@ void AltitudeTask::taskFunction()
         float currentVelocity = useEkf ? _ekf.getEstimatedVelocity() : olsVelocity;
 
         _rocketModel->setCurrentHeight(publishedAltitude);
+        _rocketModel->setFilteredPressure(filteredPressure);
         _rocketModel->setHeightGainSpeed(currentVelocity, baroData.timestamp);
+
+        // Same fit, as a time-consistent (altitude, velocity) pair for the
+        // airbrake apogee predictor.
+        RocketModel::VerticalFitState fitState;
+        fitState.altitude_m = apogeeDetector.getFitAltitude();
+        fitState.vertical_velocity_mps = currentVelocity;
+        fitState.fit_timestamp_ms = apogeeDetector.getFitTimestamp();
+        fitState.sample_timestamp_ms = baroData.timestamp;
+        _rocketModel->setVerticalFitState(fitState);
 
         // Preserve the exact data consumed by the apogee detector so flight
         // analysis can compare raw pressure with the filtered estimator input.
@@ -245,6 +317,7 @@ void AltitudeTask::taskFunction()
                 apogeeDetector.isReady(),
                 apogeeDetector.isRising(),
                 baroData.timestamp,
+                ventingDpPa,
             });
         }
 

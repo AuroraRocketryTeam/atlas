@@ -143,12 +143,12 @@ atlas/
 |------|------|------|------|
 | `SensorTask` | 50 Hz | 0 | Polls BNO055, LIS3DHTR, MS5611 into `RocketModel`, with health checks |
 | `GpsTask` | event-driven | 1 | Reads the NMEA parser into `RocketModel` |
-| `AltitudeTask` | 50 Hz (configurable) | 0 | Pressure → altitude, median filter, OLS vertical velocity, apogee detection |
+| `AltitudeTask` | 50 Hz (configurable) | 0 | Airbrake venting compensation (subtracts the CFD deltaP for the commanded opening and the Mach estimated from the OLS velocity, table `tasks/airbrakes/airbrakes_baro_venting_dp_table.csv`, menuconfig *Airbrakes*), then pressure → altitude, median filter, OLS vertical velocity, apogee detection |
 | `StorageLoggingTask` | ~12.5 Hz | 1 | Batches serialized log entries (4 KB buffer, 1 s flush) to the flight file |
 | `TelemetryTask` | 500 ms | 1 | Builds and sends `TelemetryPacket` over LoRa; publishes link status |
 | `GroundServicesTask` | — | 1 | HTTP/WebSocket server for the dashboard |
 | `HilSimulationTask` | lockstep | 0 | Replaces Sensor/GPS tasks in HIL builds (TCP server on port 5000) |
-| `AirbrakesTask` | — | 0 | Implemented and configurable, but currently disabled in every state |
+| `AirbrakesTask` | 20 Hz | 0 | `CALIBRATION` for initial movement test and `BALLISTIC_FLIGHT`. Idle below the opening altitude, then the GNC predictive PID law (`tasks/airbrakes/AirbrakesController`) predicts apogee holding the previous command and drives the opening with a PI on the apogee error. Parameters are editable on the dashboard, the Cd table is `tasks/airbrakes/airbrakes_cd_table.csv`, embedded at build time |
 
 ---
 

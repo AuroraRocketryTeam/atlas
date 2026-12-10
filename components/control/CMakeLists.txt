@@ -30,6 +30,8 @@ idf_component_register(
         "src/tasks/web/index.html"
         "src/tasks/web/style.css"
         "src/tasks/web/app.js"
+        "src/tasks/airbrakes/airbrakes_cd_table.csv"
+        "src/tasks/airbrakes/airbrakes_baro_venting_dp_table.csv"
         "${SDKCONFIG_SNAPSHOT}"
     REQUIRES
         app_update

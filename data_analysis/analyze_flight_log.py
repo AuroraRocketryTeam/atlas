@@ -42,6 +42,7 @@ COMPACT_FIELDS = {
     "alt_m": "altitude_m",
     "vz_mps": "ols_slope_mps",
     "ready": "ols_ready",
+    "vent_dp_pa": "venting_dp_pa",
     "p_pa": "pressure",
     "temp_c": "temperature",
     "sats": "satellites",
