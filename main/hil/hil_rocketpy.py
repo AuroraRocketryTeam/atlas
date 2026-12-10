@@ -150,6 +150,10 @@ hil_log = {
 
     # actuator state RocketPy actually applied at this sample
     "airbrakes_applied_level": [],
+
+    # free-stream Mach and the airbrake venting disturbance added to pressure_pa
+    "mach": [],
+    "baro_venting_dp_pa": [],
 }
 
 
@@ -167,6 +171,13 @@ def positive_int(value):
     parsed = int(value)
     if parsed <= 0:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
+def non_negative_float(value):
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
     return parsed
 
 
@@ -205,6 +216,23 @@ parser.add_argument(
     default=20,
     help="Seconds to wait for the FC TCP server after startup reset. Default: 20.",
 )
+parser.add_argument(
+    "--no-baro-venting",
+    action="store_true",
+    help=(
+        "Do not add the airbrake venting pressure disturbance (CFD deltaP table) "
+        "to the barometer pressure sent to the FC."
+    ),
+)
+parser.add_argument(
+    "--baro-venting-sigma",
+    type=non_negative_float,
+    default=0.10,
+    help=(
+        "Standard deviation of the venting disturbance as a fraction of its table "
+        "mean: each sample adds deltaP ~ N(table, sigma * table). Default: 0.10."
+    ),
+)
 
 args = parser.parse_args()
 
@@ -213,6 +241,8 @@ sampling_rate = args.sampling_rate
 requested_sensor_profile_name = args.sensor_profile
 startup_reset_enabled = not args.no_startup_reset
 startup_reset_timeout_s = args.startup_reset_timeout
+baro_venting_enabled = not args.no_baro_venting
+baro_venting_sigma_rel = args.baro_venting_sigma
 
 CONFIG_DIR = BASE_DIR / "config" / rocket_model
 CONFIG_PATH = CONFIG_DIR / f"{rocket_model}_rocketpy_config.jsonc"
@@ -412,6 +442,10 @@ for prepared_sensor in prepared_sensor_configs:
     selected_sensor_metadata[prepared_sensor.sensor_type] = sensor_metadata
 
 print(f"Sensors... READY ({selected_sensor_profile_name})")
+if baro_venting_enabled:
+    print(f"Barometer airbrake venting... ON (deltaP ~ N(table, {baro_venting_sigma_rel:.0%} of table))")
+else:
+    print("Barometer airbrake venting... OFF (--no-baro-venting)")
 
 # ----------------------------------------------------------------------
 # COMMAND HANDLERS AND TELEMETRY STREAMING
@@ -544,16 +578,18 @@ def on_fsm_state(command_sim_time_s, fsm_state):
         command_state.fsm_response_condition.notify_all()
 
 
-# Airbrake aero table Cd[opening][Mach]: the same CSV the firmware embeds, so
-# HIL tests the controller against the drag it predicts with.
-AIRBRAKES_CD_TABLE_CSV = (
+AIRBRAKES_TABLE_DIR = (
     Path(__file__).resolve().parents[2]
-    / "components" / "control" / "src" / "tasks" / "airbrakes" / "airbrakes_cd_table.csv"
+    / "components" / "control" / "src" / "tasks" / "airbrakes"
 )
+# Airbrake aero table Cd[opening][Mach]
+AIRBRAKES_CD_TABLE_CSV = AIRBRAKES_TABLE_DIR / "airbrakes_cd_table.csv"
+# Barometer venting disturbance deltaP[opening][Mach] in Pa
+AIRBRAKES_BARO_VENTING_CSV = AIRBRAKES_TABLE_DIR / "airbrakes_baro_venting_dp_table.csv"
 
 
-def load_airbrakes_cd_table(path):
-    """Parse airbrakes_cd_table.csv: header = label + Mach breakpoints, rows = opening % + Cd per Mach."""
+def load_opening_mach_table(path):
+    """Parse an airbrake CSV table: header = label + Mach breakpoints, rows = opening % + one value per Mach."""
     rows = []
     with open(path, encoding="utf-8") as csv_file:
         for line in csv_file:
@@ -562,13 +598,49 @@ def load_airbrakes_cd_table(path):
                 rows.append([cell.strip() for cell in line.split(",")])
     mach_bp = np.array([float(cell) for cell in rows[0][1:]])
     opening_bp = np.array([float(row[0]) for row in rows[1:]])
-    cd_table = np.array([[float(cell) for cell in row[1:]] for row in rows[1:]])
-    if cd_table.shape != (len(opening_bp), len(mach_bp)):
-        raise ValueError(f"{path}: every row needs one Cd per Mach breakpoint")
-    return opening_bp, mach_bp, cd_table
+    table = np.array([[float(cell) for cell in row[1:]] for row in rows[1:]])
+    if table.shape != (len(opening_bp), len(mach_bp)):
+        raise ValueError(f"{path}: every row needs one value per Mach breakpoint")
+    if np.any(np.diff(mach_bp) <= 0) or np.any(np.diff(opening_bp) <= 0):
+        raise ValueError(f"{path}: Mach and opening breakpoints must be strictly increasing")
+    return opening_bp, mach_bp, table
 
 
-AIRBRAKES_OPENING_BP_PCT, AIRBRAKES_MACH_BP, AIRBRAKES_CD_TABLE = load_airbrakes_cd_table(AIRBRAKES_CD_TABLE_CSV)
+AIRBRAKES_OPENING_BP_PCT, AIRBRAKES_MACH_BP, AIRBRAKES_CD_TABLE = load_opening_mach_table(AIRBRAKES_CD_TABLE_CSV)
+
+VENTING_OPENING_BP_PCT, VENTING_MACH_BP, VENTING_DP_TABLE_PA = load_opening_mach_table(AIRBRAKES_BARO_VENTING_CSV)
+if VENTING_MACH_BP[0] > 0.0:
+    # The disturbance scales with dynamic pressure, so it vanishes at zero
+    # airspeed: below the first breakpoint, fall linearly to 0 at Mach 0.
+    VENTING_MACH_BP = np.concatenate(([0.0], VENTING_MACH_BP))
+    VENTING_DP_TABLE_PA = np.hstack((np.zeros((VENTING_DP_TABLE_PA.shape[0], 1)), VENTING_DP_TABLE_PA))
+_venting_mach_warning_issued = False
+
+
+def baro_venting_mean_dp_pa(level, mach):
+    """Mean venting deltaP [Pa] at this airbrake level (0..1) and free-stream Mach.
+
+    Bilinear in the table; above the last Mach breakpoint the last column is
+    held (as in the firmware Cd lookup).
+    """
+    global _venting_mach_warning_issued
+    opening_pct = float(np.clip(level, 0.0, 1.0)) * 100.0
+    if opening_pct <= 0.0:
+        return 0.0
+    if mach > VENTING_MACH_BP[-1] and not _venting_mach_warning_issued:
+        _venting_mach_warning_issued = True
+        print(f"[VENTING] WARNING: Mach {mach:.3f} above the deltaP table "
+              f"(max {VENTING_MACH_BP[-1]:.2f}); holding the last column")
+    dp_vs_opening = [np.interp(mach, VENTING_MACH_BP, row) for row in VENTING_DP_TABLE_PA]
+    return float(np.interp(opening_pct, VENTING_OPENING_BP_PCT, dp_vs_opening))
+
+
+def sample_baro_venting_dp_pa(level, mach):
+    """One venting deltaP draw [Pa]: N(table mean, sigma_rel * table mean), 0 when closed."""
+    mean_dp_pa = baro_venting_mean_dp_pa(level, mach)
+    if mean_dp_pa <= 0.0:
+        return 0.0
+    return float(np.random.normal(mean_dp_pa, baro_venting_sigma_rel * mean_dp_pa))
 
 
 def airbrakes_drag_function(level, mach):
@@ -668,6 +740,8 @@ def append_hil_log_sample(
     omega2=0.0,
     omega3=0.0,
     airbrakes_applied_level=0.0,
+    mach=0.0,
+    baro_venting_dp_pa=0.0,
 ):
     """
     Log one HIL packet that was actually queued/sent to the FC.
@@ -712,6 +786,8 @@ def append_hil_log_sample(
     hil_log["altitude_m"].append(altitude_m)
 
     hil_log["airbrakes_applied_level"].append(airbrakes_applied_level)
+    hil_log["mach"].append(mach)
+    hil_log["baro_venting_dp_pa"].append(baro_venting_dp_pa)
 
 def enqueue_data(rocketpy_time_s, state, sensors):
     global seq
@@ -771,6 +847,13 @@ def enqueue_data(rocketpy_time_s, state, sensors):
     else:
         temperature_k = environment_temperature_at_asl_m(altitude_m) # since altitude_m could be noisy, also the temperature will be noisy.
 
+    # Airbrake venting: open brakes raise the pressure at the barometer vent holes
+    mach = freestream_mach(z, vx, vy, vz)
+    baro_venting_dp_pa = 0.0
+    if baro_venting_enabled:
+        baro_venting_dp_pa = sample_baro_venting_dp_pa(applied_airbrakes_level, mach)
+        pressure_pa += baro_venting_dp_pa
+
     # Build and send the payload to the FC
     payload = hil_communication.build_sim_input_payload(
         sequence_number=seq,
@@ -806,6 +889,8 @@ def enqueue_data(rocketpy_time_s, state, sensors):
         e0=e0, e1=e1, e2=e2, e3=e3,
         omega1=omega1, omega2=omega2, omega3=omega3,
         airbrakes_applied_level=applied_airbrakes_level,
+        mach=mach,
+        baro_venting_dp_pa=baro_venting_dp_pa,
     )
 
     # Update only after the packet has actually been queued and logged.
@@ -837,6 +922,19 @@ def environment_pressure_at_asl_m(altitude_asl_m):
         raise RuntimeError(
             f"RocketPy Environment.pressure failed at altitude_asl_m={altitude_asl_m!r}"
         ) from exc
+
+
+def freestream_mach(z_asl_m, vx, vy, vz):
+    """Free-stream Mach from the RocketPy truth state, wind included (as Flight.u_dot does)."""
+    try:
+        airspeed_x = float(env.wind_velocity_x(z_asl_m)) - vx
+        airspeed_y = float(env.wind_velocity_y(z_asl_m)) - vy
+        speed_of_sound = float(env.speed_of_sound(z_asl_m))
+    except Exception as exc:
+        raise RuntimeError(
+            f"RocketPy Environment wind/speed of sound failed at altitude_asl_m={z_asl_m!r}"
+        ) from exc
+    return math.sqrt(airspeed_x ** 2 + airspeed_y ** 2 + vz ** 2) / speed_of_sound
 
 
 def environment_temperature_at_asl_m(altitude_asl_m):
@@ -1653,6 +1751,15 @@ def build_capture_metadata():
         "postflight_stationary_duration_s": postflight_samples / sampling_rate,
         "airbrakes_controller_params": latest_airbrakes_controller_params,
         "airbrakes_truth_model": airbrakes_truth_model,
+        "baro_venting": {
+            "enabled": baro_venting_enabled,
+            "sigma_rel": baro_venting_sigma_rel,
+            "model": "pressure_pa += N(dp_table(level, mach), sigma_rel * dp_table(level, mach)) per sample",
+            "table_csv": str(AIRBRAKES_BARO_VENTING_CSV),
+            "opening_bp_pct": VENTING_OPENING_BP_PCT.tolist(),
+            "mach_bp": VENTING_MACH_BP.tolist(),
+            "dp_table_pa": VENTING_DP_TABLE_PA.tolist(),
+        },
         "notes": (
             "HIL payload stream sent to ESP32 flight controller. "
             "A startup reset is sent before calibration unless disabled. "

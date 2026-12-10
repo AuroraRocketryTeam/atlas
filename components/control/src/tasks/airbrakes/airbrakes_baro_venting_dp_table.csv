@@ -1,0 +1,27 @@
+# Barometer venting disturbance deltaP(opening, Mach) in Pa
+#
+# Open airbrakes create a high-pressure region that reaches the barometer vent
+# holes, so the barometer reads above the free-stream static pressure:
+#   P_meas = P_inf + deltaP_aero + noise
+#
+# Same layout as airbrakes_cd_table.csv: header = label + Mach breakpoints,
+# rows = opening % + deltaP per Mach breakpoint.
+#
+# Embedded into the firmware at build time (EMBED_TXTFILES in
+# components/control/CMakeLists.txt): AltitudeTask subtracts the estimated
+# deltaP from every barometer sample while the airbrakes are commanded open.
+# The HIL simulator (main/hil/hil_rocketpy.py) reads this same file to add the
+# disturbance to the pressure it sends to the flight computer.
+#
+opening_pct/mach, 0.1,   0.2,    0.3,    0.4,    0.5,    0.6,    0.7,    0.8,    0.9
+0,                0.0,   0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0,    0.0
+10,               1.2,   4.6,   10.5,   19.2,   31.8,   49.2,   73.6,  109.7,  166.7
+20,               2.3,   9.1,   21.0,   38.4,   63.5,   98.5,  147.3,  219.4,  333.4
+30,               3.5,  13.7,   31.4,   57.5,   95.3,  147.7,  220.9,  329.1,  500.1
+40,               4.6,  18.2,   41.9,   76.7,  127.0,  196.9,  294.6,  438.8,  666.8
+50,               5.8,  22.8,   52.4,   95.9,  158.8,  246.2,  368.2,  548.5,  833.5
+60,               7.0,  27.3,   62.9,  115.1,  190.5,  295.4,  441.8,  658.2, 1000.2
+70,               8.1,  31.9,   73.4,  134.3,  222.3,  344.6,  515.5,  767.9, 1166.9
+80,               9.3,  36.4,   83.8,  153.4,  254.0,  393.8,  589.1,  877.6, 1333.6
+90,              10.4,  41.0,   94.3,  172.6,  285.8,  443.1,  662.8,  987.3, 1500.3
+100,             11.6,  45.5,  104.8,  191.8,  317.5,  492.3,  736.4, 1097.0, 1667.0
