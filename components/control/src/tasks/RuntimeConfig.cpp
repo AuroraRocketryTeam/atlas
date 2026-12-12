@@ -44,7 +44,7 @@ static portMUX_TYPE s_config_mux = portMUX_INITIALIZER_UNLOCKED;
  */
 
 /** Schema of the RuntimeConfig layout below; bump with every layout change. */
-static constexpr uint32_t RUNTIME_CONFIG_SCHEMA_VERSION = 10;
+static constexpr uint32_t RUNTIME_CONFIG_SCHEMA_VERSION = 11;
 
 /**
  * @brief Airbrake defaults from the GNC Simulink support script
@@ -95,7 +95,6 @@ static RuntimeConfig make_default_config()
     cfg.altitude.filter_window = ALTITUDE_FILTER_DEFAULT_WINDOW;
     // Above the expected flight envelope; this is an outlier guard, not a flight-rate limiter.
     cfg.altitude.max_pressure_rate_pa_per_s = 100000.0f;
-    cfg.altitude.apogee_window_size = APOGEE_DETECTOR_DEFAULT_WINDOW;
     cfg.altitude.apogee_sample_rate_hz = 50.0f;
     cfg.altitude.apogee_trigger_velocity_mps = 2.0f;
     cfg.altitude.apogee_confirmation_windows = 3;
@@ -170,14 +169,26 @@ static uint32_t compute_checksum(RuntimeConfig cfg)
 }
 
 /*
- * Frozen layout of schemas 6-9, used only to migrate older NVS blobs.
+ * Frozen layouts of older schemas, used only to migrate NVS blobs. Do not edit
+ * them; add a new frozen layout for the next layout break instead.
  *
  * Schemas 6, 7 and 8 are prefixes of schema 9 (fields were appended). Schema
  * 10 replaced the four-float bang-bang AirbrakesConfig in the middle of the
- * struct with the predictive controller's config, which shifts every later
- * field, so older blobs must be decoded with this layout, not RuntimeConfig.
- * Do not edit this struct; add a new frozen layout for the next break instead.
+ * struct with the predictive controller's config and appended EkfConfig.
+ * Schema 11 removed AltitudeConfig::apogee_window_size together with the OLS
+ * apogee detector. Both breaks shift every later field, so older blobs must be
+ * decoded with these layouts, not RuntimeConfig.
  */
+struct LegacyAltitudeConfigV10 {
+    uint32_t filter_window;
+    float max_pressure_rate_pa_per_s;
+    uint32_t apogee_window_size;
+    float apogee_sample_rate_hz;
+    float apogee_trigger_velocity_mps;
+    uint8_t apogee_confirmation_windows;
+    uint8_t selected_barometer;
+};
+
 struct LegacyAirbrakesConfigV9 {
     float open_altitude_m;
     float close_altitude_m;
@@ -191,7 +202,7 @@ struct RuntimeConfigV9 {
     MissionConfig mission;
     FlightParametersConfig flight;
     LegacyAirbrakesConfigV9 airbrakes;
-    AltitudeConfig altitude;
+    LegacyAltitudeConfigV10 altitude;
     CalibrationConfig calibration;
     RecoveryConfig recovery;
     TelemetryConfig telemetry;
@@ -202,34 +213,110 @@ struct RuntimeConfigV9 {
     FlightTransitionConfig flight_transitions;
 };
 
-static_assert(sizeof(RuntimeConfig) > sizeof(RuntimeConfigV9),
-              "legacy blobs are read into a RuntimeConfig-sized buffer");
+struct RuntimeConfigV10 {
+    uint32_t schema_version;
+    uint32_t config_revision;
+    MissionConfig mission;
+    FlightParametersConfig flight;
+    AirbrakesConfig airbrakes;
+    LegacyAltitudeConfigV10 altitude;
+    CalibrationConfig calibration;
+    RecoveryConfig recovery;
+    TelemetryConfig telemetry;
+    bool config_locked;
+    uint32_t checksum;
+    StorageLoggingConfig storage_logging;
+    ActuatorConfig actuators;
+    FlightTransitionConfig flight_transitions;
+    EkfConfig kalman;
+};
+
+/** Large enough for the current layout and every legacy one, so any stored blob is read whole. */
+union StoredRuntimeConfig {
+    RuntimeConfig current;
+    RuntimeConfigV9 v9;
+    RuntimeConfigV10 v10;
+};
 
 /**
  * @brief Check a legacy checksum, computed over the first @p length bytes with
- *        the checksum field zeroed, exactly as older firmware stored it.
+ *        the checksum field (at @p checksumOffset) zeroed, exactly as older
+ *        firmware stored it.
  */
-static bool legacy_checksum_ok(const uint8_t *blob, size_t length)
+static bool legacy_checksum_ok(const uint8_t *blob, size_t length, size_t checksumOffset)
 {
-    RuntimeConfigV9 cfg;
-    memcpy(&cfg, blob, sizeof(cfg));
-    const uint32_t storedChecksum = cfg.checksum;
-    memset(reinterpret_cast<uint8_t *>(&cfg) + offsetof(RuntimeConfigV9, checksum), 0, sizeof(cfg.checksum));
-    return storedChecksum == fnv1a32(&cfg, length);
+    uint8_t copy[sizeof(StoredRuntimeConfig)];
+    if (length > sizeof(copy) || checksumOffset + sizeof(uint32_t) > length) return false;
+    memcpy(copy, blob, length);
+    uint32_t storedChecksum;
+    memcpy(&storedChecksum, copy + checksumOffset, sizeof(storedChecksum));
+    memset(copy + checksumOffset, 0, sizeof(storedChecksum));
+    return storedChecksum == fnv1a32(copy, length);
+}
+
+/** Copy the schema 10 altitude section, dropping the removed OLS apogee window. */
+static AltitudeConfig altitude_from_legacy(const LegacyAltitudeConfigV10 &legacy)
+{
+    AltitudeConfig altitude = {};
+    altitude.filter_window = legacy.filter_window;
+    altitude.max_pressure_rate_pa_per_s = legacy.max_pressure_rate_pa_per_s;
+    altitude.apogee_sample_rate_hz = legacy.apogee_sample_rate_hz;
+    altitude.apogee_trigger_velocity_mps = legacy.apogee_trigger_velocity_mps;
+    altitude.apogee_confirmation_windows = legacy.apogee_confirmation_windows;
+    altitude.selected_barometer = legacy.selected_barometer;
+    return altitude;
 }
 
 /**
- * @brief Decode a schema 6-9 blob into the current layout.
+ * @brief Decode a schema 10 blob (the merged airbrakes + Kalman layout) into
+ *        the current layout. Every value is kept; only the OLS apogee window
+ *        is dropped.
+ */
+static bool migrate_v10_config(const uint8_t *blob, size_t size, RuntimeConfig *out)
+{
+    if (size != sizeof(RuntimeConfigV10) ||
+        !legacy_checksum_ok(blob, size, offsetof(RuntimeConfigV10, checksum))) {
+        return false;
+    }
+    RuntimeConfigV10 legacy;
+    memcpy(&legacy, blob, sizeof(legacy));
+
+    RuntimeConfig cfg = make_default_config();
+    cfg.config_revision = legacy.config_revision;
+    cfg.mission = legacy.mission;
+    cfg.flight = legacy.flight;
+    cfg.airbrakes = legacy.airbrakes;
+    cfg.altitude = altitude_from_legacy(legacy.altitude);
+    cfg.calibration = legacy.calibration;
+    cfg.recovery = legacy.recovery;
+    cfg.telemetry = legacy.telemetry;
+    cfg.config_locked = false;
+    cfg.storage_logging = legacy.storage_logging;
+    cfg.actuators = legacy.actuators;
+    cfg.flight_transitions = legacy.flight_transitions;
+    cfg.kalman = legacy.kalman;
+    *out = cfg;
+    return true;
+}
+
+/**
+ * @brief Decode a schema 6-10 blob into the current layout.
  *
- * Fields that did not exist in the stored schema take firmware defaults. The
- * airbrake section always takes defaults: the schema 9 values parameterised
- * the removed bang-bang law and have no meaning for the predictive one. The
- * flight lock is cleared so the migrated values are reviewed and re-locked.
+ * Fields that did not exist in the stored schema take firmware defaults. For
+ * schemas 6-9 the airbrake section always takes defaults: those values
+ * parameterised the removed bang-bang law and have no meaning for the
+ * predictive one. The flight lock is cleared so the migrated values are
+ * reviewed and re-locked.
  *
  * @return true when @p blob was a valid legacy config and @p out was filled.
  */
 static bool migrate_legacy_config(const uint8_t *blob, size_t size, RuntimeConfig *out)
 {
+    uint32_t schemaVersion = 0;
+    if (size < sizeof(schemaVersion)) return false;
+    memcpy(&schemaVersion, blob, sizeof(schemaVersion));
+    if (schemaVersion == 10) return migrate_v10_config(blob, size, out);
+
     RuntimeConfigV9 legacy = {};
     memcpy(&legacy, blob, size < sizeof(legacy) ? size : sizeof(legacy));
 
@@ -241,14 +328,14 @@ static bool migrate_legacy_config(const uint8_t *blob, size_t size, RuntimeConfi
         case 9: storedLength = sizeof(RuntimeConfigV9); break;
         default: return false;
     }
-    if (size != storedLength || !legacy_checksum_ok(blob, storedLength)) return false;
+    if (size != storedLength || !legacy_checksum_ok(blob, storedLength, offsetof(RuntimeConfigV9, checksum))) return false;
 
     const RuntimeConfig defaults = make_default_config();
     RuntimeConfig cfg = defaults;
     cfg.config_revision = legacy.config_revision;
     cfg.mission = legacy.mission;
     cfg.flight = legacy.flight;
-    cfg.altitude = legacy.altitude;
+    cfg.altitude = altitude_from_legacy(legacy.altitude);
     cfg.calibration = legacy.calibration;
     cfg.recovery = legacy.recovery;
     cfg.telemetry = legacy.telemetry;
@@ -427,7 +514,6 @@ esp_err_t runtime_config_validate_each(const RuntimeConfig *cfg, RuntimeConfigVa
     validate_airbrakes(cfg->airbrakes, error, warning);
     if (cfg->altitude.filter_window < 1 || cfg->altitude.filter_window > ALTITUDE_FILTER_MAX_WINDOW) error("altitude.filter_window", "Altitude filter window must be between 1 and 31");
     if (!std::isfinite(cfg->altitude.max_pressure_rate_pa_per_s) || cfg->altitude.max_pressure_rate_pa_per_s < 1000.0f || cfg->altitude.max_pressure_rate_pa_per_s > 200000.0f) error("altitude.max_pressure_rate_pa_per_s", "Pressure slew rate must be between 1000 and 200000 Pa/s");
-    if (cfg->altitude.apogee_window_size < 3 || cfg->altitude.apogee_window_size > APOGEE_DETECTOR_MAX_WINDOW) error("altitude.apogee_window", "Apogee window must be between 3 and 64 samples");
     if (!std::isfinite(cfg->altitude.apogee_sample_rate_hz) || cfg->altitude.apogee_sample_rate_hz < 1.0f || cfg->altitude.apogee_sample_rate_hz > 200.0f) error("altitude.apogee_sample_rate_hz", "Apogee sample rate must be between 1 and 200 Hz");
     if (!std::isfinite(cfg->altitude.apogee_trigger_velocity_mps) || cfg->altitude.apogee_trigger_velocity_mps < -20.0f || cfg->altitude.apogee_trigger_velocity_mps > 20.0f) error("altitude.apogee_trigger_velocity_mps", "Apogee trigger velocity must be between -20 and 20 m/s");
     if (cfg->altitude.apogee_confirmation_windows < 1 || cfg->altitude.apogee_confirmation_windows > 10) error("altitude.apogee_confirmation_windows", "Apogee confirmation must be between 1 and 10 consecutive samples");
@@ -538,22 +624,25 @@ esp_err_t runtime_config_init(IBoardHardware *board)
         return runtime_config_save(&cfg);
     }
 
-    RuntimeConfig cfg = {};
-    size_t size = sizeof(cfg);
-    err = nvs_get_blob(handle, NVS_KEY_ACTIVE, &cfg, &size);
+    // Sized for the largest layout, so an older blob (schema 10 is larger than
+    // the current one) is read whole instead of failing with a length error.
+    StoredRuntimeConfig stored = {};
+    size_t size = sizeof(stored);
+    err = nvs_get_blob(handle, NVS_KEY_ACTIVE, &stored, &size);
     nvs_close(handle);
 
-    // Older schemas are shorter than RuntimeConfig, so they fit the buffer.
-    if (err == ESP_OK && size <= sizeof(RuntimeConfigV9)) {
+    if (err == ESP_OK && stored.current.schema_version != RUNTIME_CONFIG_SCHEMA_VERSION) {
         RuntimeConfig migrated;
-        if (migrate_legacy_config(reinterpret_cast<const uint8_t *>(&cfg), size, &migrated)) {
-            ESP_LOGW(TAG, "Migrated runtime config schema %lu to %lu; airbrake settings reset to defaults",
-                     static_cast<unsigned long>(cfg.schema_version),
-                     static_cast<unsigned long>(RUNTIME_CONFIG_SCHEMA_VERSION));
+        if (migrate_legacy_config(reinterpret_cast<const uint8_t *>(&stored), size, &migrated)) {
+            ESP_LOGW(TAG, "Migrated runtime config schema %lu to %lu%s",
+                     static_cast<unsigned long>(stored.current.schema_version),
+                     static_cast<unsigned long>(RUNTIME_CONFIG_SCHEMA_VERSION),
+                     stored.current.schema_version < 10 ? "; airbrake settings reset to defaults" : "");
             return runtime_config_save(&migrated);
         }
     }
 
+    const RuntimeConfig cfg = stored.current;
     char reason[96];
     if (err != ESP_OK || size != sizeof(cfg) || !checksum_ok(&cfg) || runtime_config_validate(&cfg, reason, sizeof(reason)) != ESP_OK) {
         RuntimeConfig defaults = runtime_config_defaults();
@@ -804,7 +893,6 @@ esp_err_t runtime_config_update_from_json(const char *json, RuntimeConfig *updat
     if (json_update_uint_if_present(json, "airbrakes_prediction_max_steps", &cfg.airbrakes.prediction_max_steps) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_uint_if_present(json, "altitude_filter_window", &cfg.altitude.filter_window) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "altitude_max_pressure_rate_pa_per_s", &cfg.altitude.max_pressure_rate_pa_per_s) != ESP_OK) return ESP_ERR_INVALID_ARG;
-    if (json_update_uint_if_present(json, "apogee_detection_window_size", &cfg.altitude.apogee_window_size) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "apogee_sample_rate_hz", &cfg.altitude.apogee_sample_rate_hz) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "apogee_trigger_velocity_mps", &cfg.altitude.apogee_trigger_velocity_mps) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "kalman_sigma_acc", &cfg.kalman.sigma_acc) != ESP_OK) return ESP_ERR_INVALID_ARG;
@@ -897,8 +985,8 @@ esp_err_t runtime_config_import_from_json(const char *json, RuntimeConfig *updat
     if (root == nullptr) return ESP_ERR_INVALID_ARG;
     const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "recovery_mode");
     const char *mode_name = cJSON_IsString(mode) ? mode->valuestring : nullptr;
-    // One schema key and 43 persisted values. Reject missing, duplicate, and extra fields.
-    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 44 &&
+    // One schema key and 42 persisted values. Reject missing, duplicate, and extra fields.
+    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 43 &&
         import_uint(root, "schema_version", &cfg.schema_version) &&
         import_string(root, "rocket_name", cfg.mission.rocket_name, sizeof(cfg.mission.rocket_name)) &&
         import_string(root, "launch_site", cfg.mission.launch_site, sizeof(cfg.mission.launch_site)) &&
@@ -926,7 +1014,6 @@ esp_err_t runtime_config_import_from_json(const char *json, RuntimeConfig *updat
         import_uint(root, "airbrakes_prediction_max_steps", &cfg.airbrakes.prediction_max_steps) &&
         import_uint(root, "altitude_filter_window", &cfg.altitude.filter_window) &&
         import_float(root, "altitude_max_pressure_rate_pa_per_s", &cfg.altitude.max_pressure_rate_pa_per_s) &&
-        import_uint(root, "apogee_detection_window_size", &cfg.altitude.apogee_window_size) &&
         import_float(root, "apogee_sample_rate_hz", &cfg.altitude.apogee_sample_rate_hz) &&
         import_float(root, "apogee_trigger_velocity_mps", &cfg.altitude.apogee_trigger_velocity_mps) &&
         import_uint(root, "apogee_confirmation_windows", &cfg.altitude.apogee_confirmation_windows) &&
@@ -1027,7 +1114,7 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
         "\"airbrakes_prediction_dt_s\":%.9g,\"airbrakes_prediction_max_steps\":%lu,"
         "\"airbrakes_cd_table\":\"%s\","
         "\"altitude_filter_window\":%lu,\"altitude_max_pressure_rate_pa_per_s\":%.9g,"
-        "\"apogee_detection_window_size\":%lu,\"apogee_sample_rate_hz\":%.9g,\"apogee_trigger_velocity_mps\":%.9g,\"apogee_confirmation_windows\":%u,"
+        "\"apogee_sample_rate_hz\":%.9g,\"apogee_trigger_velocity_mps\":%.9g,\"apogee_confirmation_windows\":%u,"
         "\"kalman_sigma_acc\":%.9g,\"kalman_sigma_baro\":%.9g,\"kalman_sigma_bias\":%.9g,\"kalman_p0_h\":%.9g,\"kalman_p0_v\":%.9g,\"kalman_p0_bias\":%.9g,"
         "\"selected_barometer\":%u,\"calibration_timeout_ms\":%lu,"
         "\"barometer_calibration_samples\":%lu,\"temperature_calibration_samples\":%lu,"
@@ -1070,7 +1157,6 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
         aeroSummary,
         static_cast<unsigned long>(cfg->altitude.filter_window),
         static_cast<double>(cfg->altitude.max_pressure_rate_pa_per_s),
-        static_cast<unsigned long>(cfg->altitude.apogee_window_size),
         static_cast<double>(cfg->altitude.apogee_sample_rate_hz),
         static_cast<double>(cfg->altitude.apogee_trigger_velocity_mps),
         static_cast<unsigned>(cfg->altitude.apogee_confirmation_windows),
@@ -1142,7 +1228,6 @@ const char *runtime_config_schema_json()
         "{\"key\":\"airbrakes_cd_table\",\"label\":\"Cd table\",\"group\":\"Airbrakes\",\"source\":\"airbrakes_cd_table.csv\",\"editable\":false,\"description\":\"Compiled-in drag table; edit the CSV in the airbrakes folder and reflash.\"},"
         "{\"key\":\"altitude_filter_window\",\"label\":\"Pressure median window\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true},"
         "{\"key\":\"altitude_max_pressure_rate_pa_per_s\",\"label\":\"Pressure slew rate\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"Pa/s\",\"editable\":true,\"locked_after_ready\":true,\"min\":1000,\"max\":200000},"
-        "{\"key\":\"apogee_detection_window_size\",\"label\":\"Apogee window\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true},"
         "{\"key\":\"apogee_sample_rate_hz\",\"label\":\"Altitude polling rate\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"Hz\",\"editable\":true,\"locked_after_ready\":true,\"description\":\"How often the task checks for new barometer samples; velocity uses sensor timestamps.\"},"
         "{\"key\":\"apogee_trigger_velocity_mps\",\"label\":\"Apogee trigger velocity\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m/s\",\"editable\":true,\"locked_after_ready\":true,\"min\":-20,\"max\":20,\"description\":\"Apogee fires once the EKF vertical velocity is at or below this value; a positive value fires just before the true apogee.\"},"
         "{\"key\":\"apogee_confirmation_windows\",\"label\":\"Apogee confirmation\",\"group\":\"Altitude & Apogee\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"samples\",\"editable\":true,\"locked_after_ready\":true,\"min\":1,\"max\":10,\"description\":\"Consecutive barometer samples with the EKF vertical velocity at or below the trigger velocity required to confirm apogee.\"},"

@@ -17,15 +17,12 @@ class RocketLogger;
 // Larger = smoother but more lag (recommended: 3-7)
 // At 10Hz sampling: window=5 adds 50ms lag
 inline constexpr size_t ALTITUDE_FILTER_MAX_WINDOW = 31;
-inline constexpr size_t APOGEE_DETECTOR_MAX_WINDOW = 64;
 inline constexpr uint32_t ALTITUDE_FILTER_DEFAULT_WINDOW = 11;
-inline constexpr uint32_t APOGEE_DETECTOR_DEFAULT_WINDOW = 25;
 
 // TODO: ApogeeDetectorConfig?
 struct AltitudeConfig {
     uint32_t filter_window;
     float max_pressure_rate_pa_per_s;
-    uint32_t apogee_window_size;
     float apogee_sample_rate_hz;
     float apogee_trigger_velocity_mps;
     uint8_t apogee_confirmation_windows;

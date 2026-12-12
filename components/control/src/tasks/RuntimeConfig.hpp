@@ -26,8 +26,9 @@ class IBoardHardware;
  * 2. Increment RUNTIME_CONFIG_SCHEMA_VERSION in RuntimeConfig.cpp. Appending
  *    a struct at the end of RuntimeConfig keeps older blobs a byte prefix of
  *    the new layout; changing a struct in the middle (as schema 10 did for
- *    AirbrakesConfig) needs a frozen copy of the old layout for migration,
- *    like RuntimeConfigV9 in RuntimeConfig.cpp.
+ *    AirbrakesConfig and schema 11 for AltitudeConfig) needs a frozen copy of
+ *    the old layout for migration, like RuntimeConfigV9 and RuntimeConfigV10
+ *    in RuntimeConfig.cpp.
  * 3. Set a safe firmware default in make_default_config(), usually from
  *    config.h while legacy code is still sharing those constants.
  * 4. Add validation in runtime_config_validate_each(). Keep the validation
