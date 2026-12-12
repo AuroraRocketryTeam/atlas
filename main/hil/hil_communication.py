@@ -30,11 +30,14 @@ HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
 # Payload format:
 # sequence_number, hil_sim_time_s, host_unix_time_s,
-# ax_m_s2, ay_m_s2, az_m_s2, attitude quaternion w/x/y/z,
+# ax_m_s2, ay_m_s2, az_m_s2, gx_rad_s, gy_rad_s, gz_rad_s,
+# attitude quaternion w/x/y/z,
 # pressure_pa, temperature_k,
 # latitude_deg, longitude_deg, altitude_m
-PAYLOAD_FMT = "<IfIffffffffffff"
+PAYLOAD_FMT = "<IfI" + "f" * 15
 PAYLOAD_SIZE = struct.calcsize(PAYLOAD_FMT)
+# Must match sim_packet_t in components/control/src/tasks/hil/HilSimulationTask.cpp.
+assert PAYLOAD_SIZE == 72, PAYLOAD_SIZE
 
 # Extended command format (mirrors fc_command_packet_t in Command.hpp):
 # command_sim_time_s, open_main, open_drogue, airbrakes_deployment, fsm_state,
@@ -139,6 +142,9 @@ def build_sim_input_payload(
     ax_m_s2,
     ay_m_s2,
     az_m_s2,
+    gx_rad_s,
+    gy_rad_s,
+    gz_rad_s,
     quaternion_w,
     quaternion_x,
     quaternion_y,
@@ -159,6 +165,9 @@ def build_sim_input_payload(
         float(ax_m_s2),
         float(ay_m_s2),
         float(az_m_s2),
+        float(gx_rad_s),
+        float(gy_rad_s),
+        float(gz_rad_s),
         float(quaternion_w),
         float(quaternion_x),
         float(quaternion_y),
@@ -179,6 +188,9 @@ def decode_sim_input_payload(payload):
         ax_m_s2,
         ay_m_s2,
         az_m_s2,
+        gx_rad_s,
+        gy_rad_s,
+        gz_rad_s,
         quaternion_w,
         quaternion_x,
         quaternion_y,
@@ -199,6 +211,9 @@ def decode_sim_input_payload(payload):
         ax_m_s2,
         ay_m_s2,
         az_m_s2,
+        gx_rad_s,
+        gy_rad_s,
+        gz_rad_s,
         quaternion_w,
         quaternion_x,
         quaternion_y,

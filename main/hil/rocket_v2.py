@@ -8,6 +8,35 @@ from typing import Any, Callable, Optional, Sequence, List
 from rocketpy.rocket.rocket import Rocket
 from rocketpy.environment.environment import Environment
 from rocketpy.control.controller import _Controller
+from rocketpy.sensors import Accelerometer, Barometer, GnssReceiver, Gyroscope
+
+# Sensors the state logger forwards, by RocketPy class. They are looked up by
+# type, so the order in which they were added to the rocket does not matter.
+_LOGGED_SENSOR_TYPES = {
+    "accelerometer": Accelerometer,
+    "gyroscope": Gyroscope,
+    "barometer": Barometer,
+    "gnss": GnssReceiver,
+}
+
+
+def _logged_sensors_by_type(sensors):
+    """Return the one sensor of each logged type, keyed like _LOGGED_SENSOR_TYPES."""
+    found = {}
+    for sensor in sensors:
+        for key, sensor_class in _LOGGED_SENSOR_TYPES.items():
+            if isinstance(sensor, sensor_class):
+                if key in found:
+                    raise ValueError(f"State logger expects one {key}, got more than one")
+                found[key] = sensor
+
+    missing = [key for key in _LOGGED_SENSOR_TYPES if key not in found]
+    if missing:
+        raise ValueError(
+            "State logger requires an accelerometer, gyroscope, barometer and GNSS "
+            f"attached to the rocket; missing: {', '.join(missing)}"
+        )
+    return found
 
 class RocketV2(Rocket):
     def __init__(self, *args, **kwargs):
@@ -40,27 +69,21 @@ class RocketV2(Rocket):
                 print("_sensors is None. Skip.")
                 return
 
-            # The most recent measurements of the sensors are provided with the ``sensor.measurement`` attribute.            
-            # RocketPy passes sensors in the same order in which they were added to the rocket.
-            
-            # This controller expects:
-            #   sensors[0] -> accelerometer
-            #   sensors[1] -> barometer
-            #   sensors[2] -> GNSS
-            if len(_sensors) < 3:
-                raise ValueError(
-                    f"Airbrakes controller requires at least 3 sensors "
-                    f"(accelerometer, barometer, GNSS), got {len(_sensors)}"
-                )
+            # The most recent measurements of the sensors are provided with the ``sensor.measurement`` attribute.
+            # Sensors are found by type, not by the order they were added to the rocket.
+            logged_sensors = _logged_sensors_by_type(_sensors)
 
-            accel_sensor, barometer_sensor, gnss_sensor = _sensors[:3]
-
-            accel_clean     = accel_sensor.measurement
-            barometer_clean = barometer_sensor.measurement
-            gnss_clean      = gnss_sensor.measurement
+            accel_clean     = logged_sensors["accelerometer"].measurement
+            gyro_clean      = logged_sensors["gyroscope"].measurement
+            barometer_clean = logged_sensors["barometer"].measurement
+            gnss_clean      = logged_sensors["gnss"].measurement
 
             if accel_clean is None:
                 print("accel_clean is None. Skip.")
+                return
+
+            if gyro_clean is None:
+                print("gyro_clean is None. Skip.")
                 return
 
             if barometer_clean is None:
@@ -75,6 +98,12 @@ class RocketV2(Rocket):
                 raise ValueError(
                     f"Accelerometer measurement must have 3 components, "
                     f"got {len(accel_clean)}: {accel_clean}"
+                )
+
+            if len(gyro_clean) != 3:
+                raise ValueError(
+                    f"Gyroscope measurement must have 3 components, "
+                    f"got {len(gyro_clean)}: {gyro_clean}"
                 )
 
             # RocketPy's Barometer.measurement is a scalar pressure in Pa.
@@ -116,6 +145,9 @@ class RocketV2(Rocket):
             ax = accel_clean[0]
             ay = accel_clean[1]
             az = accel_clean[2]
+            gx = gyro_clean[0]
+            gy = gyro_clean[1]
+            gz = gyro_clean[2]
             p = barometer_clean
             lat = gnss_clean[0]
             lon = gnss_clean[1]
@@ -125,6 +157,9 @@ class RocketV2(Rocket):
                 "ax": ax,
                 "ay": ay,
                 "az": az,
+                "gx": gx,
+                "gy": gy,
+                "gz": gz,
                 "p": p,
                 "lat": lat,
                 "lon": lon,

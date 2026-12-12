@@ -2914,6 +2914,25 @@ def plot_hil_log(
     fig_accel.tight_layout()
 
     # ------------------------------------------------------------------
+    # Gyroscope payload (captures recorded before the gyro was sent lack it)
+    # ------------------------------------------------------------------
+    gyro_keys = ("gyro_x_rad_s", "gyro_y_rad_s", "gyro_z_rad_s")
+    if all(len(hil_log.get(key, [])) == len(sim_time_s) for key in gyro_keys):
+        fig_gyro, ax_gyro = plt.subplots(figsize=(12, 5))
+        for key, label in zip(gyro_keys, ("wx [deg/s]", "wy [deg/s]", "wz [deg/s]")):
+            ax_gyro.plot(sim_time_s, np.degrees(_as_array(hil_log, key)), label=label)
+        _mark_event_lines(ax_gyro, drogue_times, "OPEN_DROGUE")
+        _mark_event_lines(ax_gyro, main_times, "OPEN_MAIN")
+        _mark_fsm_event_lines(ax_gyro, fsm_events)
+        _mark_time_eclipses(ax_gyro, time_eclipses, sim_time_s)
+        ax_gyro.set_title("Gyroscope Payload Sent to FC")
+        ax_gyro.set_xlabel("Simulation time [s]")
+        ax_gyro.set_ylabel("Angular rate [deg/s]")
+        ax_gyro.grid(True)
+        _set_legend_if_needed(ax_gyro)
+        fig_gyro.tight_layout()
+
+    # ------------------------------------------------------------------
     # Temperature payload
     # ------------------------------------------------------------------
     # fig_temp, ax_temp = plt.subplots(figsize=(12, 4))

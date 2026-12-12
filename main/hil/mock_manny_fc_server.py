@@ -95,7 +95,7 @@ MAGIC = 0xA5A55A5A
 HEADER_FMT = "!IHH"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 
-PAYLOAD_FMT = "<IfIffffffffffff"
+PAYLOAD_FMT = "<IfI" + "f" * 15
 PAYLOAD_SIZE = struct.calcsize(PAYLOAD_FMT)
 
 # Mirrors fc_command_packet_t; the mock reports no altitude estimate (timestamp 0)
@@ -151,6 +151,9 @@ class SimInput:
     accel_x_m_s2: float
     accel_y_m_s2: float
     accel_z_m_s2: float
+    gyro_x_rad_s: float
+    gyro_y_rad_s: float
+    gyro_z_rad_s: float
     quaternion_w: float
     quaternion_x: float
     quaternion_y: float

@@ -84,6 +84,12 @@ Bugs:
           self.rotation_sensor_to_body @ self.cross_axis_matrix # add self.
       )
       ```
+4. `gyroscope.py` measure method projects the body rates with the sensor->body matrix instead of body->sensor, keeps measuring RocketPy's stale omega under a parachute, and applies acceleration sensitivity to the inertial, gravity-free acceleration.
+   - Modify the Gyroscope class in `rocketpy/sensors/gyroscope.py`. Patch the `measure()` method with the code present in the `gyroscope_patch.py`, and import `Matrix` next to `Vector` at the top of the file:
+      ```python
+      from ..mathutils.vector_matrix import Matrix, Vector
+      ```
+   - `hil_rocketpy.py` checks the installed `Gyroscope.measure()` at startup and refuses to run on an unpatched RocketPy.
 
 ### 4. Install RocketPy from source
 ```bash
@@ -323,9 +329,18 @@ Current supported sensor types:
 
 ```text
 Accelerometer
+Gyroscope      (BNO055; requires the patched Gyroscope.measure() from gyroscope_patch.py)
 Barometer
 GnssReceiver
 ```
+
+Gyroscope values are in RocketPy units (rad/s); formulas such as
+`"=radians(0.014)"` keep the BNO055 datasheet numbers (deg/s) readable.
+The `noisy` profiles use the datasheet typical values (rev 1.8, Table 0-2):
+range 2000 deg/s, 1/16 deg/s resolution, 0.014 deg/s/sqrt(Hz) noise
+(0.1 deg/s rms), +/-1 deg/s zero-rate offset, 1 % cross-axis. `very_noisy`
+uses the maximum (3 sigma) values. The bias random walk is not in the
+datasheet and is an assumed value.
 
 Rules:
 
@@ -348,6 +363,10 @@ Typical structure:
       "Accelerometer": {
         "name": "Clean Accelerometer",
         "consider_gravity": true,
+        "orientation": [0, 0, 0]
+      },
+      "Gyroscope": {
+        "name": "Clean Gyroscope",
         "orientation": [0, 0, 0]
       },
       "Barometer": { "name": "Clean Barometer" },
@@ -523,13 +542,34 @@ launcher raises a timeout instead of marking the flight recovered.
 Every simulator sample is sent as `MSG_TYPE_SIM_INPUT`.
 
 ```text
-format: <IfIffffffff
-size:   44 bytes
+format: <IfIfffffffffffffff   ("<IfI" + "f" * 15)
+size:   72 bytes (sim_packet_t in HilSimulationTask.cpp)
 fields: sequence_number, hil_sim_time_s, host_unix_time_s,
         ax_m_s2, ay_m_s2, az_m_s2,
+        gx_rad_s, gy_rad_s, gz_rad_s,
+        quaternion_w, quaternion_x, quaternion_y, quaternion_z,
         pressure_pa, temperature_k,
         latitude_deg, longitude_deg, altitude_m
 ```
+
+The gyroscope (`gx..gz`) is the BNO055 angular rate in the same sensor frame
+as `ax..az`. It is sent in rad/s; the FC stores it in `IMUData` in deg/s,
+like the real BNO055 driver. The quaternion is RocketPy's truth attitude.
+
+The gyroscope is attached to the RocketPy rocket like the other sensors and
+measured by the patched `Gyroscope.measure()` (`gyroscope_patch.py`).
+`RocketV2`'s state logger finds the sensors by type and forwards the reading
+as `gx..gz`. The body rates `omega1..3` go through `B -> S_clean -> S_out`
+with the Accelerometer mounting, then the `Gyroscope` profile object's
+temperature drift, noise, bias random walk, constant bias, range clamp and
+quantization. While RocketPy's attitude is frozen (rail, and the 3-DOF
+parachute phase where `omega1..3` keep a stale value) the patch measures a
+zero rate. Pad and landed samples have no RocketPy Flight state, so
+`hil_rocketpy.py` passes a zero rate through the same `Gyroscope` object;
+they still carry the bias and noise. The `Gyroscope` profile must use the
+same orientation as the `Accelerometer` (same BNO055 die) and
+`acceleration_sensitivity` 0, because the stationary samples do not model
+it; the launcher refuses anything else.
 
 ### FC command packet
 
@@ -596,6 +636,7 @@ vx, vy, vz
 e0, e1, e2, e3
 omega1, omega2, omega3
 accel_x_m_s2, accel_y_m_s2, accel_z_m_s2
+gyro_x_rad_s, gyro_y_rad_s, gyro_z_rad_s
 pressure_pa, temperature_k
 latitude_deg, longitude_deg, altitude_m
 ```

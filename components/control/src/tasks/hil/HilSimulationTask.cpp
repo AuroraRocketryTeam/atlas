@@ -50,6 +50,9 @@ typedef struct __attribute__((packed)) {
     float ax;               // acceleration x
     float ay;               // acceleration y
     float az;               // acceleration z
+    float gx;               // angular velocity x [rad/s]
+    float gy;               // angular velocity y [rad/s]
+    float gz;               // angular velocity z [rad/s]
     float qw;               // body-to-inertial attitude quaternion
     float qx;
     float qy;
@@ -61,7 +64,7 @@ typedef struct __attribute__((packed)) {
     float alt;              // altitude
 } sim_packet_t;
 
-static_assert(sizeof(sim_packet_t) == 60, "HIL simulator packet layout mismatch");
+static_assert(sizeof(sim_packet_t) == 72, "HIL simulator packet layout mismatch");
 
 /* ===================== SOCKET HELPERS ===================== */
 
@@ -469,8 +472,11 @@ void HilSimulationTask::taskFunction() {
 
             /* ================= FILL SENSOR DATA ================= */
 
+            constexpr float RADIANS_TO_DEGREES = 180.0f / 3.14159265358979323846f;
+
             IMUData bnoData;
-            bnoData.validGroups = IMUData::VALIDITY_ATTITUDE | IMUData::VALIDITY_ACCELERATION;
+            bnoData.validGroups = IMUData::VALIDITY_ATTITUDE | IMUData::VALIDITY_ANGULAR_VELOCITY |
+                                  IMUData::VALIDITY_ACCELERATION;
             AccelerometerSensorData lis3dhData;
             GPSData gps;
             
@@ -480,6 +486,9 @@ void HilSimulationTask::taskFunction() {
             bnoData.acceleration_x = pkt.ax;
             bnoData.acceleration_y = pkt.ay;
             bnoData.acceleration_z = pkt.az;
+            bnoData.angular_velocity_x = pkt.gx * RADIANS_TO_DEGREES;
+            bnoData.angular_velocity_y = pkt.gy * RADIANS_TO_DEGREES;
+            bnoData.angular_velocity_z = pkt.gz * RADIANS_TO_DEGREES;
             bnoData.quaternion_w = pkt.qw;
             bnoData.quaternion_x = pkt.qx;
             bnoData.quaternion_y = pkt.qy;
@@ -488,7 +497,6 @@ void HilSimulationTask::taskFunction() {
             // TODO: add "gravity" vector and "linear acceleration" to IMUData struct, and fill them here.
             // The cleanest method is to take them from RocketPy data.
 
-            constexpr float RADIANS_TO_DEGREES = 180.0f / 3.14159265358979323846f;
             const float roll = std::atan2(
                 2.0f * (pkt.qw * pkt.qx + pkt.qy * pkt.qz),
                 1.0f - 2.0f * (pkt.qx * pkt.qx + pkt.qy * pkt.qy));
@@ -516,8 +524,8 @@ void HilSimulationTask::taskFunction() {
             gps.setSensorName("GPS_SIM");
 
             LOG_EVERY_MS(HIL_PACKET_LOG_PERIOD_MS, INFO, TAG,
-                         "Received sim packet: time=%" PRIu32 " ax=%.2f ay=%.2f az=%.2f p=%.2f t=%.2f lat=%.6f lon=%.6f alt=%.2f",
-                         sim_time_ms, pkt.ax, pkt.ay, pkt.az, pkt.p, pkt.t, pkt.lat, pkt.lon, pkt.alt);
+                         "Received sim packet: time=%" PRIu32 " ax=%.2f ay=%.2f az=%.2f gx=%.3f gy=%.3f gz=%.3f p=%.2f t=%.2f lat=%.6f lon=%.6f alt=%.2f",
+                         sim_time_ms, pkt.ax, pkt.ay, pkt.az, pkt.gx, pkt.gy, pkt.gz, pkt.p, pkt.t, pkt.lat, pkt.lon, pkt.alt);
             
             /* ================= UPDATE MODEL ================= */
 

@@ -20,6 +20,7 @@ from rocketpy import Environment, Flight, SolidMotor, RocketV2
 from rocketpy import Accelerometer
 from rocketpy import Barometer
 from rocketpy import GnssReceiver
+from rocketpy import Gyroscope
 
 import hil_communication
 from hil_config import (
@@ -141,6 +142,9 @@ hil_log = {
     "accel_x_m_s2": [],
     "accel_y_m_s2": [],
     "accel_z_m_s2": [],
+    "gyro_x_rad_s": [],
+    "gyro_y_rad_s": [],
+    "gyro_z_rad_s": [],
     "pressure_pa": [],
     "true_pressure_pa": [],
     "temperature_k": [],
@@ -402,9 +406,11 @@ print("Rocket... READY")
 # ----------------------------------------------------------------------
 SENSOR_CLASSES = {
     "Accelerometer": Accelerometer,
+    "Gyroscope": Gyroscope,
     "Barometer": Barometer,
     "GnssReceiver": GnssReceiver,
 }
+
 
 selected_sensor_profile_name, prepared_sensor_configs = prepare_sensor_configs(
     config=cfg,
@@ -423,7 +429,10 @@ for prepared_sensor in prepared_sensor_configs:
     # HIL config uses radians for 3-angle inertial-sensor orientations.
     # Some RocketPy versions still apply deg2rad() internally to 3-angle
     # constructor values, so pass an explicit S_clean -> B matrix instead.
-    if prepared_sensor.sensor_type == "Accelerometer" and "orientation" in sensor_constructor_kwargs:
+    if (
+        prepared_sensor.sensor_type in ("Accelerometer", "Gyroscope")
+        and "orientation" in sensor_constructor_kwargs
+    ):
         effective_orientation_matrix = _rocketpy_constructor_orientation_from_config(
             sensor_constructor_kwargs["orientation"]
         )
@@ -721,6 +730,9 @@ def append_hil_log_sample(
     accel_x_m_s2,
     accel_y_m_s2,
     accel_z_m_s2,
+    gyro_x_rad_s,
+    gyro_y_rad_s,
+    gyro_z_rad_s,
     pressure_pa,
     temperature_k,
     latitude_deg,
@@ -747,7 +759,8 @@ def append_hil_log_sample(
     Log one HIL packet that was actually queued/sent to the FC.
 
     Truth state is stored in RocketPy inertial/body attitude variables.
-    Accelerometer channels are stored exactly as payload output: ``S_out``.
+    Accelerometer and gyroscope channels are stored exactly as payload
+    output: ``S_out``.
 
     During calibration there is no RocketPy Flight state yet, so we log a
     stationary synthetic truth state. During flight, enqueue_data(...) passes
@@ -776,6 +789,10 @@ def append_hil_log_sample(
     hil_log["accel_x_m_s2"].append(accel_x_m_s2)
     hil_log["accel_y_m_s2"].append(accel_y_m_s2)
     hil_log["accel_z_m_s2"].append(accel_z_m_s2)
+
+    hil_log["gyro_x_rad_s"].append(gyro_x_rad_s)
+    hil_log["gyro_y_rad_s"].append(gyro_y_rad_s)
+    hil_log["gyro_z_rad_s"].append(gyro_z_rad_s)
 
     hil_log["pressure_pa"].append(pressure_pa)
     hil_log["true_pressure_pa"].append(environment_pressure_at_asl_m(z))
@@ -830,15 +847,19 @@ def enqueue_data(rocketpy_time_s, state, sensors):
     omega2 = require_callback_float(state, "omega2", "state")
     omega3 = require_callback_float(state, "omega3", "state")
 
-    # Extract sensor payload sent to the FC. Accelerometer is already S_out.
+    # Extract sensor payload sent to the FC. Accelerometer and gyroscope are
+    # already S_out.
     accel_x_m_s2 = require_callback_float(sensors, "ax", "sensors")
     accel_y_m_s2 = require_callback_float(sensors, "ay", "sensors")
     accel_z_m_s2 = require_callback_float(sensors, "az", "sensors")
+    gyro_x_rad_s = require_callback_float(sensors, "gx", "sensors")
+    gyro_y_rad_s = require_callback_float(sensors, "gy", "sensors")
+    gyro_z_rad_s = require_callback_float(sensors, "gz", "sensors")
     pressure_pa = require_callback_float(sensors, "p", "sensors")
     latitude_deg = require_callback_float(sensors, "lat", "sensors")
     longitude_deg = require_callback_float(sensors, "lon", "sensors")
     altitude_m = require_callback_float(sensors, "alt", "sensors")
-    
+
     # RocketPy/RocketV2 currently does not expose barometer temperature in the
     # state-and-sensors callback. If the callback provides it, use it. Otherwise
     # derive it explicitly from the configured Environment at current altitude.
@@ -861,6 +882,9 @@ def enqueue_data(rocketpy_time_s, state, sensors):
         ax_m_s2=accel_x_m_s2,
         ay_m_s2=accel_y_m_s2,
         az_m_s2=accel_z_m_s2,
+        gx_rad_s=gyro_x_rad_s,
+        gy_rad_s=gyro_y_rad_s,
+        gz_rad_s=gyro_z_rad_s,
         quaternion_w=e0,
         quaternion_x=e1,
         quaternion_y=e2,
@@ -879,6 +903,9 @@ def enqueue_data(rocketpy_time_s, state, sensors):
         accel_x_m_s2=accel_x_m_s2,
         accel_y_m_s2=accel_y_m_s2,
         accel_z_m_s2=accel_z_m_s2,
+        gyro_x_rad_s=gyro_x_rad_s,
+        gyro_y_rad_s=gyro_y_rad_s,
+        gyro_z_rad_s=gyro_z_rad_s,
         pressure_pa=pressure_pa,
         temperature_k=temperature_k,
         latitude_deg=latitude_deg,
@@ -1210,6 +1237,12 @@ def _apply_stationary_sensor_models(
         (accel_x_m_s2, accel_y_m_s2, accel_z_m_s2),
     )
 
+    noisy_gyro_x_rad_s, noisy_gyro_y_rad_s, noisy_gyro_z_rad_s = \
+        _apply_vector_sensor_pipeline(
+            selected_sensor_instances["Gyroscope"],
+            (0.0, 0.0, 0.0),
+        )
+
     noisy_pressure_pa = _apply_scalar_sensor_pipeline(barometer_sensor, pressure_pa)
     
     # GNSS noise in RocketPy doesn't follow the same pipeline of the others.
@@ -1228,6 +1261,9 @@ def _apply_stationary_sensor_models(
         float(noisy_accel_x_m_s2),
         float(noisy_accel_y_m_s2),
         float(noisy_accel_z_m_s2),
+        float(noisy_gyro_x_rad_s),
+        float(noisy_gyro_y_rad_s),
+        float(noisy_gyro_z_rad_s),
         float(noisy_pressure_pa),
         float(noisy_temperature_k),
         float(noisy_latitude_deg),
@@ -1362,6 +1398,9 @@ def run_preflight_calibration(mailbox, rate_hz):
             sample_accel_x_m_s2,
             sample_accel_y_m_s2,
             sample_accel_z_m_s2,
+            sample_gyro_x_rad_s,
+            sample_gyro_y_rad_s,
+            sample_gyro_z_rad_s,
             sample_pressure_pa,
             sample_temperature_k,
             sample_latitude_deg,
@@ -1386,6 +1425,9 @@ def run_preflight_calibration(mailbox, rate_hz):
             ax_m_s2=sample_accel_x_m_s2,
             ay_m_s2=sample_accel_y_m_s2,
             az_m_s2=sample_accel_z_m_s2,
+            gx_rad_s=sample_gyro_x_rad_s,
+            gy_rad_s=sample_gyro_y_rad_s,
+            gz_rad_s=sample_gyro_z_rad_s,
             quaternion_w=initial_e0,
             quaternion_x=initial_e1,
             quaternion_y=initial_e2,
@@ -1431,6 +1473,9 @@ def run_preflight_calibration(mailbox, rate_hz):
                 accel_x_m_s2=sample_accel_x_m_s2,
                 accel_y_m_s2=sample_accel_y_m_s2,
                 accel_z_m_s2=sample_accel_z_m_s2,
+                gyro_x_rad_s=sample_gyro_x_rad_s,
+                gyro_y_rad_s=sample_gyro_y_rad_s,
+                gyro_z_rad_s=sample_gyro_z_rad_s,
                 pressure_pa=sample_pressure_pa,
                 temperature_k=sample_temperature_k,
                 latitude_deg=sample_latitude_deg,
@@ -1463,6 +1508,9 @@ def run_preflight_calibration(mailbox, rate_hz):
                 f"a=({sample_accel_x_m_s2:.3f},"
                 f"{sample_accel_y_m_s2:.3f},"
                 f"{sample_accel_z_m_s2:.3f}) "
+                f"w=({sample_gyro_x_rad_s:.4f},"
+                f"{sample_gyro_y_rad_s:.4f},"
+                f"{sample_gyro_z_rad_s:.4f}) "
                 f"gps=({sample_latitude_deg:.7f},"
                 f"{sample_longitude_deg:.7f},"
                 f"{sample_altitude_m:.2f})"
@@ -1551,7 +1599,7 @@ def run_postflight_recovery(mailbox, rate_hz):
     for sample_index in range(POSTFLIGHT_MAX_DURATION_S * rate_hz):
         fc_time_s = last_flight_fc_time_s + (sample_index + 1) * sample_period_s
         (
-            ax, ay, az, pressure_pa, temperature_k,
+            ax, ay, az, gx, gy, gz, pressure_pa, temperature_k,
             latitude, longitude, altitude_m,
         ) = _apply_stationary_sensor_models(
             accel_x_m_s2=stationary_acceleration[0],
@@ -1567,6 +1615,7 @@ def run_postflight_recovery(mailbox, rate_hz):
             sequence_number=seq,
             hil_sim_time_s=fc_time_s,
             ax_m_s2=ax, ay_m_s2=ay, az_m_s2=az,
+            gx_rad_s=gx, gy_rad_s=gy, gz_rad_s=gz,
             quaternion_w=landing_attitude[0],
             quaternion_x=landing_attitude[1],
             quaternion_y=landing_attitude[2],
@@ -1598,6 +1647,7 @@ def run_postflight_recovery(mailbox, rate_hz):
             seq_value=seq,
             hil_sim_time_s=compact_hil_time(fc_time_s),
             accel_x_m_s2=ax, accel_y_m_s2=ay, accel_z_m_s2=az,
+            gyro_x_rad_s=gx, gyro_y_rad_s=gy, gyro_z_rad_s=gz,
             pressure_pa=pressure_pa, temperature_k=temperature_k,
             latitude_deg=latitude, longitude_deg=longitude, altitude_m=altitude_m,
             x=landing_x, y=landing_y, z=conditions["elevation_m"],
@@ -1765,8 +1815,16 @@ def build_capture_metadata():
             "A startup reset is sent before calibration unless disabled. "
             "Preflight stationary samples are sent before Flight(...) is created, "
             "covering calibration and Ground Services until READY_FOR_LAUNCH. "
-            "Calibration accelerometer/barometer samples reuse the selected RocketPy "
-            "sensor objects for noise, drift, bias and quantization. "
+            "Calibration accelerometer/gyroscope/barometer samples reuse the selected "
+            "RocketPy sensor objects for noise, drift, bias and quantization. "
+            "In flight the gyroscope payload is the Gyroscope sensor attached to the "
+            "rocket, measured by the patched Gyroscope.measure() (gyroscope_patch.py): "
+            "body rates omega1..3 go through B -> S_clean -> S_out (same mounting as "
+            "the accelerometer) and the Gyroscope object's drift, noise and quantization; "
+            "it is sent in rad/s and the FC stores it in deg/s like the BNO055. "
+            "While RocketPy's attitude is frozen (rail, and the 3-DOF parachute phase "
+            "where omega1..3 keep a stale value) the gyroscope measures a zero rate; "
+            "omega1..3 in hil_log stay RocketPy's raw state. "
             "After RocketPy impact, stationary samples at the landing location continue "
             "through the same sensor objects until the FC reports RECOVERED. "
             "The TCP link is closed locally at the end; no final FC reset is sent. "

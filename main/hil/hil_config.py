@@ -71,6 +71,18 @@ DEFAULT_CLEAN_SENSOR_PROFILE: dict[str, dict[str, Any]] = {
         "name": "Clean Accelerometer",
         "_position": 0,
     },
+    "Gyroscope": {
+        "orientation": [0, 0, 0],
+        "noise_density": 0.0,
+        "random_walk_density": 0.0,
+        "constant_bias": 0.0,
+        "temperature_bias": 0.0,
+        "temperature_scale_factor": 0.0,
+        "cross_axis_sensitivity": 0.0,
+        "acceleration_sensitivity": 0.0,
+        "name": "Clean Gyroscope",
+        "_position": 0,
+    },
     "Barometer": {
         "noise_density": 0.0,
         "random_walk_density": 0.0,

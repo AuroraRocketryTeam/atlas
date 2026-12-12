@@ -274,6 +274,11 @@
           "consider_gravity": true,
           "orientation": [0, 0, 0]
         },
+        "Gyroscope": {
+          "name": "Clean Gyroscope",
+          // Same BNO055 die as the accelerometer: keep the same orientation.
+          "orientation": [0, 0, 0]
+        },
         "Barometer": {
           "name": "Clean Barometer"
         },
@@ -316,6 +321,41 @@
 
           // RocketPy interprets this as percent. 0.3 means 0.3%.
           "cross_axis_sensitivity": 0.3
+        },
+
+        "Gyroscope": {
+          "name": "Noisy Gyroscope",
+          // BNO055 datasheet typical values (rev 1.8, Table 0-2, gyroscope).
+          // RocketPy gyroscope units are rad/s; the FC receives rad/s and
+          // stores deg/s like the real BNO055 driver.
+
+          // Range RFS2000 (BNO055 default in AMG mode): +/-2000 deg/s.
+          "measurement_range": "=radians(2000)",
+
+          // Sensitivity 16 LSB/(deg/s) -> 1/16 deg/s quantization step.
+          "resolution": "=radians(1 / 16)",
+
+          // Output noise density 0.014 deg/s/sqrt(Hz) (0.1 deg/s rms).
+          "noise_density": "=radians(0.014)",
+          "noise_variance": 1.0,
+
+          // Bias random walk is not in the datasheet: assumed value,
+          // about 0.07 deg/s of drift after 3 minutes.
+          "random_walk_density": "=radians(0.005)",
+          "random_walk_variance": 1.0,
+
+          // Zero-rate offset: +/-1 deg/s typical per axis. AMG mode applies
+          // no offset compensation, so the FC must remove it on the pad.
+          "constant_bias": ["=radians(1.0)", "=radians(-0.7)", "=radians(0.5)"],
+
+          "operating_temperature": 298.15,
+
+          // TCO +/-0.015 deg/s/K, TCS +/-0.03 %/K.
+          "temperature_bias": "=radians(0.015)",
+          "temperature_scale_factor": 0.03,
+
+          // Cross-axis sensitivity: +/-1 % typical.
+          "cross_axis_sensitivity": 1.0
         },
 
         "Barometer": {
@@ -368,6 +408,21 @@
         "cross_axis_sensitivity": 1.0
       },
 
+        "Gyroscope": {
+          "name": "Very Noisy Gyroscope",
+          // BNO055 datasheet maximum (3 sigma) values.
+          // Output noise 0.3 deg/s rms max: 3x the typical density.
+          "noise_density": "=radians(0.042)",
+          "random_walk_density": "=radians(0.015)",
+          // Zero-rate offset: +/-3 deg/s max (3 sigma) per axis; only one
+          // axis at the maximum, all three there at once is improbable.
+          "constant_bias": ["=radians(3.0)", "=radians(-1.5)", "=radians(1.0)"],
+          // TCO +/-0.03 deg/s/K, TCS +/-0.07 %/K, cross-axis +/-3 %.
+          "temperature_bias": "=radians(0.03)",
+          "temperature_scale_factor": 0.07,
+          "cross_axis_sensitivity": 3.0
+        },
+
         "Barometer": {
           "name": "Very Noisy Barometer",
           "noise_density": 25.0,
@@ -392,13 +447,20 @@
         // Constant bias, random walk and temperature drift are excluded
         // because they could not be reliably identified.
         //
-        // If we switch RocketPy to 25 Hz, the corresponding coefficients
-        // for approximately the same per-measurement RMS would be:
-        // Accelerometer noise_density	[0.034, 0.030, 0.040]
-        // Barometer noise_density	0.266
+        // RocketPy draws white noise with per-sample std
+        // noise_density * sqrt(sampling rate), so each noise_density below is
+        // the measured per-sample RMS / sqrt(_sampling_rate_hz).
+        // If RocketPy runs at another --sampling-rate, change it here to keep
+        // approximately the same per-measurement RMS.
+        "_sampling_rate_hz": 50,
 
         "Accelerometer": {
           "name": "Realistic BNO055 Accelerometer",
+
+          "_sampling_rate_hz": "=$Sensors._profiles.realistic_noise._sampling_rate_hz",
+
+          // Measured per-sample RMS per axis [m/s²].
+          "_rms_m_s2": [0.170, 0.148, 0.198],
 
           // Manny's current ±16 g configuration.
           "measurement_range": 160.0,
@@ -406,21 +468,70 @@
           // Observed logging resolution.
           "resolution": 0.01,
 
-          // RMS at 50 Hz: approximately [0.170, 0.148, 0.198] m/s².
-          "noise_density": [0.024, 0.021, 0.028],
+          // [m/s²/sqrt(Hz)]
+          "noise_density": [
+            "=$_rms_m_s2.0 / sqrt($_sampling_rate_hz)",
+            "=$_rms_m_s2.1 / sqrt($_sampling_rate_hz)",
+            "=$_rms_m_s2.2 / sqrt($_sampling_rate_hz)"
+          ],
           "noise_variance": 1.0
+        },
+
+        "Gyroscope": {
+          "name": "Realistic BNO055 AMG Gyroscope",
+
+          "_sampling_rate_hz": "=$Sensors._profiles.realistic_noise._sampling_rate_hz",
+
+          // BNO055 full scale and quantization step [deg/s].
+          "_full_scale_deg_s": 2000,
+          "_lsb_deg_s": "=1 / 16",
+
+          // Empirical noise from two FRED flights (deg/s)
+          "_rms_deg_s": [0.122716, 0.113280, 0.086675],
+
+          // The quantization is simulated separately through "resolution", so
+          // its uniform variance q²/12 is removed from the measured RMS
+          // to avoid counting it twice.
+          "_quantization_variance_deg2_s2": "=$_lsb_deg_s**2 / 12",
+          "_white_rms_deg_s": [
+            "=sqrt($_rms_deg_s.0**2 - $_quantization_variance_deg2_s2)",
+            "=sqrt($_rms_deg_s.1**2 - $_quantization_variance_deg2_s2)",
+            "=sqrt($_rms_deg_s.2**2 - $_quantization_variance_deg2_s2)"
+          ],
+
+          "measurement_range": "=radians($_full_scale_deg_s)",
+          "resolution": "=radians($_lsb_deg_s)",
+
+          // [rad/s/sqrt(Hz)]
+          "noise_density": [
+            "=radians($_white_rms_deg_s.0) / sqrt($_sampling_rate_hz)",
+            "=radians($_white_rms_deg_s.1) / sqrt($_sampling_rate_hz)",
+            "=radians($_white_rms_deg_s.2) / sqrt($_sampling_rate_hz)"
+          ],
+
+          "noise_variance": 1.0,
+
+          // Not identifiable with sufficient confidence from the flight logs.
+          "constant_bias": 0.0,
+          "random_walk_density": 0.0,
+          "random_walk_variance": 1.0
         },
 
         "Barometer": {
           "name": "Realistic MS5611 Barometer",
 
+          "_sampling_rate_hz": "=$Sensors._profiles.realistic_noise._sampling_rate_hz",
+
+          // Measured per-sample RMS [Pa].
+          "_rms_pa": 1.33,
+
           "measurement_range": 200000,
           "resolution": 1.0,
 
-          // RMS at 50 Hz: approximately 1.33 Pa.
-          "noise_density": 0.188,
+          // [Pa/sqrt(Hz)]
+          "noise_density": "=$_rms_pa / sqrt($_sampling_rate_hz)",
           "noise_variance": 1.0
-        }
+        },
 
         // GNSS inherits from clean; no GNSS noise calibration available.
       }
