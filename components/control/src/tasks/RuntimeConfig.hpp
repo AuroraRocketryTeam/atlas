@@ -239,8 +239,10 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
  *
  * The web UI uses this schema to group fields, choose controls, show ranges,
  * and mark values as read-only or locked after ready-for-launch.
+ *
+ * @return A constant, NUL-terminated JSON string in flash; never null.
  */
-esp_err_t runtime_config_schema_json(char *out, size_t out_size);
+const char *runtime_config_schema_json();
 
 /**
  * @brief Validate a RuntimeConfig and return the first error as text.

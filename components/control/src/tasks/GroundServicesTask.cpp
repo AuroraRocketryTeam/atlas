@@ -89,7 +89,7 @@ static constexpr size_t AUTH_HEADER_MAX_LEN = 96;
 static constexpr size_t AUTH_SHA256_HEX_LEN = 64;
 static constexpr size_t AUTH_SIGNATURE_HEX_LEN = 64;
 static constexpr size_t BODY_MAX_LEN = 4096;
-static constexpr size_t RESPONSE_BUFFER_SIZE = 14336; // ground-only heap; the config schema alone is ~13.7 KB
+static constexpr size_t RESPONSE_BUFFER_SIZE = 14336;
 static constexpr size_t STREAM_CHUNK_SIZE = 4096;
 static constexpr size_t LOG_RESPONSE_BUFFER_SIZE = 4096;
 static constexpr size_t MAX_HTTP_CLIENTS = 4;
@@ -1540,10 +1540,7 @@ esp_err_t GroundServicesTask::runtimeConfigValidationGetHandler(httpd_req_t *req
 esp_err_t GroundServicesTask::runtimeConfigSchemaGetHandler(httpd_req_t *req)
 {
     if (!authOrSend(req)) return ESP_OK;
-    if (runtime_config_schema_json(s_responseBuffer, RESPONSE_BUFFER_SIZE) != ESP_OK) {
-        return sendErrorJson(req, "500 Internal Server Error", "runtime_config_schema_json response too large");
-    }
-    return sendJson(req, "200 OK", s_responseBuffer);
+    return sendJson(req, "200 OK", runtime_config_schema_json());
 }
 
 esp_err_t GroundServicesTask::runtimeConfigResetHandler(httpd_req_t *req)

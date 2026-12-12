@@ -897,8 +897,8 @@ esp_err_t runtime_config_import_from_json(const char *json, RuntimeConfig *updat
     if (root == nullptr) return ESP_ERR_INVALID_ARG;
     const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "recovery_mode");
     const char *mode_name = cJSON_IsString(mode) ? mode->valuestring : nullptr;
-    // One schema key and 37 persisted values. Reject missing, duplicate, and extra fields.
-    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 38 &&
+    // One schema key and 43 persisted values. Reject missing, duplicate, and extra fields.
+    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 44 &&
         import_uint(root, "schema_version", &cfg.schema_version) &&
         import_string(root, "rocket_name", cfg.mission.rocket_name, sizeof(cfg.mission.rocket_name)) &&
         import_string(root, "launch_site", cfg.mission.launch_site, sizeof(cfg.mission.launch_site)) &&
@@ -1107,10 +1107,11 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
  * IBoardHardware. Only editable RuntimeConfig fields are accepted by
  * runtime_config_update_from_json() and persisted back to NVS.
  */
-esp_err_t runtime_config_schema_json(char *out, size_t out_size)
+const char *runtime_config_schema_json()
 {
-    if (out == nullptr) return ESP_ERR_INVALID_ARG;
-    int n = snprintf(out, out_size,
+    // A single string kept in flash, the dashboard response is sent
+    // straight from here, so adding fields never needs a bigger RAM buffer.
+    static const char kSchema[] =
         "{\"ok\":true,\"fields\":["
         "{\"key\":\"rocket_name\",\"label\":\"Rocket name\",\"group\":\"Identity\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true,\"description\":\"Mission display name.\"},"
         "{\"key\":\"launch_site\",\"label\":\"Launch site\",\"group\":\"Identity\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true,\"description\":\"Human-readable launch location.\"},"
@@ -1182,8 +1183,8 @@ esp_err_t runtime_config_schema_json(char *out, size_t out_size)
         "{\"key\":\"lora_m1_pin\",\"label\":\"LoRa M1 pin\",\"group\":\"Board Hardware\",\"source\":\"BoardHardware\",\"editable\":false,\"description\":\"LoRa mode pin M1.\"},"
         "{\"key\":\"main_actuator_pin\",\"label\":\"Main actuator pin\",\"group\":\"Board Hardware\",\"source\":\"BoardHardware\",\"editable\":false,\"description\":\"Main parachute actuator GPIO.\"},"
         "{\"key\":\"drogue_actuator_pin\",\"label\":\"Drogue actuator pin\",\"group\":\"Board Hardware\",\"source\":\"BoardHardware\",\"editable\":false,\"description\":\"Drogue actuator GPIO.\"}"
-        "]}");
-    return (n > 0 && static_cast<size_t>(n) < out_size) ? ESP_OK : ESP_ERR_NO_MEM;
+        "]}";
+    return kSchema;
 }
 
 struct ValidationJsonContext {

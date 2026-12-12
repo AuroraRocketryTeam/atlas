@@ -243,7 +243,11 @@ async function authenticateOperator() {
   authState.textContent = 'AUTHENTICATING…';
   try {
     const res = await authFetch('/api/config/schema');
-    if (!res.ok) throw new Error('Authentication failed');
+    if (res.status === 401) throw new Error('authentication failed');
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(`server error ${res.status}${body.error ? `: ${body.error}` : ''}`);
+    }
     setAuthState(true);
   } catch (err) {
     setAuthState(false, `VIEWER - ${err.message || 'authentication failed'}`);
