@@ -97,11 +97,11 @@
     "burn_time": 0.64,
     "coordinate_system_orientation": "nozzle_to_combustion_chamber"
   },
-  "RocketV2": {
+  "Rocket": {
     "radius": 0.0425,
     "_dry_mass": 2.595,
     "_ballast": 0.0,
-    "mass": "= $RocketV2._dry_mass + $RocketV2._ballast",
+    "mass": "= $Rocket._dry_mass + $Rocket._ballast",
     "inertia": [1.49, 1.49, 0.01],
     "power_off_drag": "FRED_v2.0_CD_power_off.csv",
     "power_on_drag": "FRED_v2.0_CD_power_on.csv",

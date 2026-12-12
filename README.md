@@ -319,7 +319,7 @@ python mock_manny_fc_server.py                                   # run without h
 ```
 
 Rocket configurations are in `main/hil/config/` (`fred`, `nemesis`).
-[`main/hil/README.md`](main/hil/README.md) covers the patched RocketPy setup, the
+[`main/hil/README.md`](main/hil/README.md) covers the RocketPy fork setup ([HilRocketPy](https://github.com/AuroraRocketryTeam/HilRocketPy)), the
 config format, the sensor profiles, reference frames, the wire protocol and the
 capture format.
 

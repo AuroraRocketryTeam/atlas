@@ -30,74 +30,49 @@ Main files:
 
 ## Installation
 
-### 1. Clone RocketPy
-```bash
-git clone --depth=1 https://github.com/RocketPy-Team/RocketPy.git
-cd RocketPy
-```
+The HIL needs the team's RocketPy fork,
+[AuroraRocketryTeam/HilRocketPy](https://github.com/AuroraRocketryTeam/HilRocketPy),
+not stock RocketPy. The fork adds what the launcher relies on:
 
-### 2. Python Environment
+- `Rocket.add_state_and_sensors_logger()`: a discrete controller that forwards
+  the RocketPy state and the latest accelerometer, gyroscope, barometer and GNSS
+  readings to `enqueue_data()` at the HIL sampling rate. Sensors are found by
+  type, so their order on the rocket does not matter.
+- Corrected `Accelerometer.measure()`: the CDM acceleration is rotated to the
+  body frame before the body-frame tangential and centripetal terms are added,
+  body vectors are projected onto the sensor axes with body->sensor (the
+  transpose of `orientation`), and cross-axis sensitivity mixes the sensor axes
+  afterwards. Gravity is the value `Flight` passes.
+- Corrected `Gyroscope.measure()`: the same body->sensor projection and
+  cross-axis mixing; a zero rate while RocketPy's attitude is frozen (rail and
+  3-DOF parachute phase, where `omega1..3` keep a stale value); acceleration
+  sensitivity driven by the specific force at the sensor; temperature drift
+  before noise.
+
+On stock RocketPy the launcher stops with an `AttributeError` on
+`add_state_and_sensors_logger()`. The launcher does not otherwise check the
+sensor fixes, so install the fork as below rather than an older patched copy.
+
+### 1. Python environment
 ```bash
 python3 -m venv venv_dev_rocketpy
 source venv_dev_rocketpy/bin/activate
 ```
 
-> [!NOTE] This version is still using the modified version of the RocketPy simulator with the RocketV2 class that exposes "add_state_and_sensors_logger()" method. Consider changing it to the wrapper in order to not depend on the internal code structure of RocketPy.
-### 3. Modify RocketPy
-1. add ```rocket_v2.py``` in ```RocketPy/rocketpy/rocket/```,
-2. modify the ```__init__.py``` in ```RocketPy/rocketpy``` and expose ```RocketV2``` class:
-```python
-from .rocket import (
-    AeroSurface,
-    AirBrakes,
-    Components,
-    EllipticalFins,
-    Fins,
-    FreeFormFins,
-    GenericSurface,
-    LinearGenericSurface,
-    NoseCone,
-    Parachute,
-    PointMassRocket,
-    RailButtons,
-    RocketV2, # modify this line
-    Tail,
-    TrapezoidalFins)
-```
-3. modify the ```__init__.py``` in ```RocketPy/rocketpy/rocket``` and expose ```RocketV2``` class:
-```python
-from rocketpy.rocket.rocket_v2 import RocketV2   # modify this line
-```
-
-Bugs:
-1. [THIS HAS BEEN FIXED] ~~~change ```RocketPy/rocketpy/simulation/flight.py#L3746```, comment ```tmp_dict[time]._controllers += node._controllers``` (duplicated, adding twice the controllers).~~~
-2. Controllers callback are called twice: 
-   - [self.__process_sensors_and_controllers_at_current_node(node, phase)](https://github.com/RocketPy-Team/RocketPy/blob/cb15a393ee2d9430cc21c57c98768dc1890a198a/rocketpy/simulation/flight.py#L699-L700)
-   - COMMENT THIS ONE OUT in `flight.py#L701`: [for controller in node._controllers:](https://github.com/RocketPy-Team/RocketPy/blob/cb15a393ee2d9430cc21c57c98768dc1890a198a/rocketpy/simulation/flight.py#L701)
-3. `accelerometer.py` measure method gives weird values. Instead of -1g+1g=0g, it was giving -1g-1g=-2g and also there was a mix in the reference frames.
-   - Modify the Accelerometer class in `rocketpy/sensors/accelerometer.py`. Patch the `measure()` method with the code present in the `accelerometer_patch.py`.
-   - Modify the Sensor class in `rocketpy/sensors/sensor.py`. Make the `cross_axis_matrix` an attribute in order to make it visible outside the `init()` method:
-      ```python
-      self.cross_axis_matrix =  [...] # add self.
-
-      self._total_rotation_sensor_to_body = (
-          self.rotation_sensor_to_body @ self.cross_axis_matrix # add self.
-      )
-      ```
-4. `gyroscope.py` measure method projects the body rates with the sensor->body matrix instead of body->sensor, keeps measuring RocketPy's stale omega under a parachute, and applies acceleration sensitivity to the inertial, gravity-free acceleration.
-   - Modify the Gyroscope class in `rocketpy/sensors/gyroscope.py`. Patch the `measure()` method with the code present in the `gyroscope_patch.py`, and import `Matrix` next to `Vector` at the top of the file:
-      ```python
-      from ..mathutils.vector_matrix import Matrix, Vector
-      ```
-   - `hil_rocketpy.py` checks the installed `Gyroscope.measure()` at startup and refuses to run on an unpatched RocketPy.
-
-### 4. Install RocketPy from source
+### 2. Install the fork
 ```bash
-pip install -r requirements.txt
-pip install .
+pip install "git+https://github.com/AuroraRocketryTeam/HilRocketPy.git@master"
+pip install json-with-comments   # provides the `jsonc` module the config loader uses
 ```
 
-### 5. Run the simulation
+For development on the fork itself, install a clone in editable mode instead:
+
+```bash
+git clone https://github.com/AuroraRocketryTeam/HilRocketPy.git
+pip install -e ./HilRocketPy
+```
+
+### 3. Run the simulation
 - enable the HIL firmware profile as described below, then build and flash `atlas-esp-idf`.
 - connect to the board WiFi SoftAP, for example `Aurora AP` at `192.168.4.1`.
 - ```bash
@@ -244,7 +219,7 @@ CMake reconfigures the affected targets; do not use `menuconfig` or edit
 
 ## Configuration model
 
-The config is intentionally close to RocketPy naming. Sections such as `Environment`, `SolidMotor`, `RocketV2`, `add_motor`, and `Flight` map to RocketPy constructors or methods.
+The config is intentionally close to RocketPy naming. Sections such as `Environment`, `SolidMotor`, `Rocket`, `add_motor`, and `Flight` map to RocketPy constructors or methods.
 
 Rules:
 
@@ -261,7 +236,7 @@ Mandatory sections:
 ```text
 Environment
 SolidMotor
-RocketV2
+Rocket
 add_motor
 Flight
 Sensors
@@ -308,7 +283,7 @@ Formulas are strings starting with `=` and must evaluate to numbers.
 Examples:
 
 ```jsonc
-"mass": "= $RocketV2._dry_mass + $RocketV2._ballast"
+"mass": "= $Rocket._dry_mass + $Rocket._ballast"
 "position": "= $add_tail.position + $add_tail.length"
 "cd_s": "= $_cd * $_area"
 "_wind_u_ground": "= $_wind_magnitude_ground_m_s * sin(radians($_wind_heading_deg))"
@@ -329,7 +304,7 @@ Current supported sensor types:
 
 ```text
 Accelerometer
-Gyroscope      (BNO055; requires the patched Gyroscope.measure() from gyroscope_patch.py)
+Gyroscope      (BNO055; requires the HilRocketPy Gyroscope.measure())
 Barometer
 GnssReceiver
 ```
@@ -557,19 +532,20 @@ as `ax..az`. It is sent in rad/s; the FC stores it in `IMUData` in deg/s,
 like the real BNO055 driver. The quaternion is RocketPy's truth attitude.
 
 The gyroscope is attached to the RocketPy rocket like the other sensors and
-measured by the patched `Gyroscope.measure()` (`gyroscope_patch.py`).
-`RocketV2`'s state logger finds the sensors by type and forwards the reading
+measured by the HilRocketPy `Gyroscope.measure()`.
+`Rocket.add_state_and_sensors_logger()` finds the sensors by type and forwards the reading
 as `gx..gz`. The body rates `omega1..3` go through `B -> S_clean -> S_out`
 with the Accelerometer mounting, then the `Gyroscope` profile object's
 temperature drift, noise, bias random walk, constant bias, range clamp and
 quantization. While RocketPy's attitude is frozen (rail, and the 3-DOF
-parachute phase where `omega1..3` keep a stale value) the patch measures a
-zero rate. Pad and landed samples have no RocketPy Flight state, so
+parachute phase where `omega1..3` keep a stale value) the gyroscope measures
+a zero rate. Pad and landed samples have no RocketPy Flight state, so
 `hil_rocketpy.py` passes a zero rate through the same `Gyroscope` object;
 they still carry the bias and noise. The `Gyroscope` profile must use the
 same orientation as the `Accelerometer` (same BNO055 die) and
 `acceleration_sensitivity` 0, because the stationary samples do not model
-it; the launcher refuses anything else.
+it. The launcher does not check this: every bundled profile follows it, so keep
+it when you add or edit one.
 
 ### FC command packet
 

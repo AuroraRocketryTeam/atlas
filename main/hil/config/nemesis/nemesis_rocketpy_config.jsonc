@@ -82,7 +82,7 @@
     "throat_radius": 0.02,
     "coordinate_system_orientation": "nozzle_to_combustion_chamber"
   },
-  "RocketV2": {
+  "Rocket": {
     "radius": 0.075,
     "mass": 22.74,
     "inertia": [14.304, 14.304, 0.078],

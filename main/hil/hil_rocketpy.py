@@ -16,7 +16,7 @@ import numpy as np
 
 np.random.seed(seed=42)  # For reproducible calibration results
 
-from rocketpy import Environment, Flight, SolidMotor, RocketV2
+from rocketpy import Environment, Flight, Rocket, SolidMotor
 from rocketpy import Accelerometer
 from rocketpy import Barometer
 from rocketpy import GnssReceiver
@@ -355,7 +355,7 @@ print("Motor... READY")
 # ----------------------------------------------------------------------
 # ROCKET STRUCTURE
 # ----------------------------------------------------------------------
-rocket = RocketV2(**prepare_rocketpy_kwargs(require_config_section(cfg, "RocketV2"), CONFIG_DIR))
+rocket = Rocket(**prepare_rocketpy_kwargs(require_config_section(cfg, "Rocket"), CONFIG_DIR))
 
 if "set_rail_buttons" in cfg:
     rocket.set_rail_buttons(**prepare_rocketpy_kwargs(cfg["set_rail_buttons"], CONFIG_DIR))
@@ -860,7 +860,7 @@ def enqueue_data(rocketpy_time_s, state, sensors):
     longitude_deg = require_callback_float(sensors, "lon", "sensors")
     altitude_m = require_callback_float(sensors, "alt", "sensors")
 
-    # RocketPy/RocketV2 currently does not expose barometer temperature in the
+    # RocketPy's state-and-sensors logger does not expose barometer temperature in the
     # state-and-sensors callback. If the callback provides it, use it. Otherwise
     # derive it explicitly from the configured Environment at current altitude.
     if "temperature" in sensors:
@@ -1219,8 +1219,8 @@ def _apply_stationary_sensor_models(
         the exact configured sensor noise, bias, random walk, temperature drift
         and quantization are applied by the RocketPy sensor objects.
 
-    Temperature is currently not a RocketPy barometer measurement in RocketV2's
-    callback path. The temperature is derived from the current altitude and the 
+    Temperature is currently not a RocketPy barometer measurement in the state
+    logger's callback path. The temperature is derived from the current altitude and the 
     configured Environment, so it is already noisy if the altitude is noisy.
     """
     try:
@@ -1818,7 +1818,7 @@ def build_capture_metadata():
             "Calibration accelerometer/gyroscope/barometer samples reuse the selected "
             "RocketPy sensor objects for noise, drift, bias and quantization. "
             "In flight the gyroscope payload is the Gyroscope sensor attached to the "
-            "rocket, measured by the patched Gyroscope.measure() (gyroscope_patch.py): "
+            "rocket, measured by the HilRocketPy Gyroscope.measure(): "
             "body rates omega1..3 go through B -> S_clean -> S_out (same mounting as "
             "the accelerometer) and the Gyroscope object's drift, noise and quantization; "
             "it is sent in rad/s and the FC stores it in deg/s like the BNO055. "

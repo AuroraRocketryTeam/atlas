@@ -534,7 +534,7 @@ def _resolve_path_value(
     Resolve a ``$reference`` used by a formula.
 
     Examples:
-    - ``$RocketV2.mass``: absolute lookup from the root config.
+    - ``$Rocket.mass``: absolute lookup from the root config.
     - ``$add_tail.length``: absolute lookup from the root config.
     - ``$_cd``: local lookup inside the current dict.
     - ``$lag_se``: local lookup if present in current dict, otherwise root lookup.
@@ -631,7 +631,7 @@ def _eval_numeric_formula(
     Evaluate a small numeric-only formula.
 
     Supported syntax examples:
-    - ``= $RocketV2._dry_mass + $RocketV2._ballast``
+    - ``= $Rocket._dry_mass + $Rocket._ballast``
     - ``= $add_tail.position + $add_tail.length``
     - ``= $_cd * $_area``
     - ``= sin(radians($_wind_heading_deg))``
