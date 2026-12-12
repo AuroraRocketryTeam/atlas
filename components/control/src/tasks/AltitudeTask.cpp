@@ -22,6 +22,14 @@ static constexpr uint32_t UNUSUAL_BAROMETER_DT_MS = 75;
 // Increase this value to reduce flash/SPI load without changing estimator behavior.
 static constexpr uint32_t ALTITUDE_LOG_INTERVAL_SAMPLES = 1;
 static_assert(ALTITUDE_LOG_INTERVAL_SAMPLES > 0);
+// The venting correction leaves an error on each barometer sample: the venting
+// varies from sample to sample around the table value, and the brake lags the
+// command. While the brakes are open the EKF treats the sample as this much
+// less precise: sigma = VENTING_RESIDUAL_REL_SIGMA * deltaP_hat, added in quadrature to
+// sigma_baro. Without it the EKF rejects those samples, inflates its covariance
+// (bias included) and snaps back, so the velocity jumps by several m/s whenever
+// the brakes move fast or open wide.
+static constexpr float VENTING_RESIDUAL_REL_SIGMA = 0.25f;
 
 AltitudeTask::AltitudeTask(std::shared_ptr<RocketModel> rocketModel,
                            std::shared_ptr<RocketLogger> logger)
@@ -201,7 +209,21 @@ void AltitudeTask::taskFunction()
             continue;
         }
         
-        // --- EKF update: once per NEW barometer sample, with the raw pressure ---
+        // Remove the airbrake venting disturbance before any estimator sees the
+        // sample: P_corrected = P_meas - deltaP_hat(M_hat, opening)
+        float ventingDpPa = 0.0f;
+        if (ventingTable != nullptr) {
+            const float openingPct = std::clamp(_rocketModel->getCommand().getAirbrakes(), 0.0f, 1.0f) * 100.0f;
+            if (openingPct > 0.0f && (useEkf || apogeeDetector.isReady())) {
+                const float vzForMach = useEkf ? _ekf.getEstimatedVelocity() : apogeeDetector.getVelocity();
+                const float hAglForMach = useEkf ? _ekf.getEstimatedAltitude() : lastAltitudeAglM;
+                const float mach = estimateMach(vzForMach, hAglForMach + runtimeConfig.mission.launch_site_altitude_m);
+                ventingDpPa = estimateBaroVentingDpPa(*ventingTable, openingPct, mach);
+            }
+        }
+        const float compensatedPressure = baroData.pressure - ventingDpPa;
+
+        // --- EKF update: once per NEW barometer sample, with the venting-compensated pressure ---
         // (the duplicate check above guarantees this sample has not been fused yet;
         {
             float pRef, hOff;
@@ -219,33 +241,19 @@ void AltitudeTask::taskFunction()
             if (!_ekf.isInitialized()) {
                 // Lazy init: seed h from this sample so the first innovation is ~0
                 _ekf.setAtmosphere(pRef, tRef, hOff);
-                _ekf.init(calculateAltitude(baroData.pressure, pRef) - hOff, 0.0f, 0.0f,
+                _ekf.init(calculateAltitude(compensatedPressure, pRef) - hOff, 0.0f, 0.0f,
                           runtimeConfig.kalman.P0_h, runtimeConfig.kalman.P0_v, runtimeConfig.kalman.P0_bias,
                           runtimeConfig.kalman.sigma_acc, runtimeConfig.kalman.sigma_baro, runtimeConfig.kalman.sigma_bias);
                 LOG_INFO("AltitudeTask", "EKF initialized: h0=%.2f m pRef=%.1f Pa tRef=%.2f K", _ekf.getEstimatedAltitude(), pRef, tRef);
             } else if (useEkf) {
-                _ekf.update(baroData.pressure, ExtKalmanFilter::NIS_GATE);
+                const float ventingSigmaPa = VENTING_RESIDUAL_REL_SIGMA * ventingDpPa;
+                _ekf.update(compensatedPressure, ExtKalmanFilter::NIS_GATE, ventingSigmaPa * ventingSigmaPa);
             }
         }
 
         const uint32_t sampleDtMs = lastTimestamp == 0 ? 0 : baroData.timestamp - lastTimestamp;
         lastTimestamp = baroData.timestamp;
-        float rawPressure = baroData.pressure;
-
-        // Remove the airbrake venting disturbance before the slew limiter and the
-        // median filter see the sample: P_corrected = P_meas - deltaP_hat(M_hat, opening).
-        // The opening is the commanded one (the servo position is not measured) and
-        // the Mach comes from the previous OLS fit, |vz| over the ISA speed of sound.
-        float ventingDpPa = 0.0f;
-        if (ventingTable != nullptr) {
-            const float openingPct = std::clamp(_rocketModel->getCommand().getAirbrakes(), 0.0f, 1.0f) * 100.0f;
-            if (openingPct > 0.0f && apogeeDetector.isReady()) {
-                const float mach = estimateMach(apogeeDetector.getVelocity(),
-                                                lastAltitudeAglM + runtimeConfig.mission.launch_site_altitude_m);
-                ventingDpPa = estimateBaroVentingDpPa(*ventingTable, openingPct, mach);
-                rawPressure -= ventingDpPa;
-            }
-        }
+        float rawPressure = compensatedPressure;
 
         // Clamp by elapsed time so a delayed SPI sample retains its legitimate pressure change.
         if (lastValidPressure < 0.0f) {

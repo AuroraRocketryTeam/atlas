@@ -293,9 +293,11 @@ public:
     /**
      * @param p    Measured static pressure [Pa]
      * @param gate NIS rejection threshold (chi-square, 1 DOF)
+     * @param extraVariance Variance added to the barometer noise for this sample
+     *        only [Pa^2], for a known extra error such as the airbrake venting residual.
      * @return true if the measurement was applied, false if it was rejected.
      */
-    bool update(float p, float gate) {
+    bool update(float p, float gate, float extraVariance = 0.0f) {
         if (!_is_initialized) return false;
 
         const float base = pressure_base();
@@ -306,9 +308,11 @@ public:
 
         /* --- Innovation --- */
         const float y = p - m_pressure;
+        /* --- Measurement noise for this sample --- */
+        const float Rk = R + ((std::isfinite(extraVariance) && extraVariance > 0.0f) ? extraVariance : 0.0f);
         
         /* --- Innovation Covariance --- */ 
-        const float S = P11 * H11 * H11 + R;
+        const float S = P11 * H11 * H11 + Rk;
 
         if (S <= 0.0f || !std::isfinite(y)) return false; // invalid
 
@@ -340,12 +344,12 @@ public:
         const float J21 = -G21 * H11;
         const float J31 = -G31 * H11;
         
-        P22 = P11 * J21 * J21 + 2 * P12 * J21 + P22 + G21 * G21 * R;
-        P23 = (P11 * J31 + P13) * J21 + P12 * J31 + P23 + G21 * G31 * R;
-        P33 = P11 * J31 * J31 + 2 * P13 * J31 + P33 + G31 * G31 * R;
-        P13 = (P11 * J31 + P13) * J11 + G11 * G31 * R;
-        P12 = (P11 * J21 + P12) * J11 + G11 * G21 * R;
-        P11 = P11 * J11 * J11 + G11 * G11 * R;
+        P22 = P11 * J21 * J21 + 2 * P12 * J21 + P22 + G21 * G21 * Rk;
+        P23 = (P11 * J31 + P13) * J21 + P12 * J31 + P23 + G21 * G31 * Rk;
+        P33 = P11 * J31 * J31 + 2 * P13 * J31 + P33 + G31 * G31 * Rk;
+        P13 = (P11 * J31 + P13) * J11 + G11 * G31 * Rk;
+        P12 = (P11 * J21 + P12) * J11 + G11 * G21 * Rk;
+        P11 = P11 * J11 * J11 + G11 * G11 * Rk;
 
         return true;
     }
