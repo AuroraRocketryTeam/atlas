@@ -305,12 +305,20 @@ void AltitudeTask::taskFunction()
         _rocketModel->setFilteredPressure(filteredPressure);
         _rocketModel->setHeightGainSpeed(currentVelocity, baroData.timestamp);
 
-        // Same fit, as a time-consistent (altitude, velocity) pair for the
-        // airbrake apogee predictor.
+        // A time-consistent (altitude, velocity) pair for the airbrake apogee
+        // predictor. The EKF state is the current one, so both values describe
+        // this barometer sample. The OLS fallback pairs the slope with the fitted
+        // altitude at the window centroid, the instant that slope describes.
         RocketModel::VerticalFitState fitState;
-        fitState.altitude_m = apogeeDetector.getFitAltitude();
-        fitState.vertical_velocity_mps = currentVelocity;
-        fitState.fit_timestamp_ms = apogeeDetector.getFitTimestamp();
+        if (useEkf) {
+            fitState.altitude_m = publishedAltitude;
+            fitState.vertical_velocity_mps = currentVelocity;
+            fitState.fit_timestamp_ms = baroData.timestamp;
+        } else {
+            fitState.altitude_m = apogeeDetector.getFitAltitude();
+            fitState.vertical_velocity_mps = olsVelocity;
+            fitState.fit_timestamp_ms = apogeeDetector.getFitTimestamp();
+        }
         fitState.sample_timestamp_ms = baroData.timestamp;
         _rocketModel->setVerticalFitState(fitState);
 
