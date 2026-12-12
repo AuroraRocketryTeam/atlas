@@ -123,7 +123,7 @@
     {
       "name": "Main",
       "_trigger": "main",
-      "_cd": 0.1,
+      "_cd": 0.97,
       "_area": 10.5070863,
       "cd_s": "= $_cd * $_area",
       "lag": 1.73,
@@ -132,7 +132,7 @@
     {
       "name": "Drogue",
       "_trigger": "drogue",
-      "_cd": 0.1,
+      "_cd": 0.97,
       "_area": 0.6566929,
       "cd_s": "= $_cd * $_area",
       "lag": 1.73,
