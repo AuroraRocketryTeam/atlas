@@ -157,9 +157,28 @@ void AirbrakesTask::airbrakes_ctl_law() {
     bool computeWarningIssued = false;
     uint32_t logCycleCounter = 0;
 
+    // The task also runs through APOGEE, only so that the apogee
+    // transition does not wait for it to stop, once the FSM has left
+    // BALLISTIC_FLIGHT the brakes stay closed
+    bool holdClosed = false;
+
     while (running)
     {
         esp_task_wdt_reset();
+
+        if (!holdClosed && _fsm->getCurrentState() != RocketState::BALLISTIC_FLIGHT)
+        {
+            holdClosed = true;
+            airbrakesCommand(0.0f);
+            LOG_INFO(TAG, "left BALLISTIC_FLIGHT, airbrakes held closed");
+            if (_logger) _logger->logInfo(TAG, "left BALLISTIC_FLIGHT, airbrakes held closed");
+        }
+        if (holdClosed)
+        {
+            airbrakesCommand(0.0f);
+            vTaskDelay(pdMS_TO_TICKS(TASK_PERIOD_MS));
+            continue;
+        }
 
         const TickType_t controlTime = xTaskGetTickCount();
         const TickType_t elapsedTicks = controlTime - lastControlTime;
