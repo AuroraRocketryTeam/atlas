@@ -430,144 +430,6 @@ private:
 };
 
 /**
- * @brief Estimates vertical velocity from a bounded window of altitude samples.
- *
- * Given timestamped samples $(t_i, h_i)$, the detector fits:
- *
- * $$ h_i = v t_i + b $$
- *
- * by ordinary least squares. The fitted slope $v$ is vertical velocity.
- * Real barometer timestamps are used, so a delayed sample changes the sample
- * interval instead of producing a false velocity estimate.
- *
- */
-template <size_t MaxWindowSize>
-class OLSApogeeDetector {
-public:
-    OLSApogeeDetector()
-    {
-        _altitudeSamplesM.fill(0.0f);
-        _sampleTimestampsMs.fill(0);
-    }
-
-    // The caller supplies RuntimeConfig-validated values before the first sample.
-    void configure(size_t windowSize, float apogeeTriggerVelocityMps,
-                   uint8_t confirmationWindows)
-    {
-        _activeWindowSize = windowSize;
-        _apogeeTriggerVelocityMps = apogeeTriggerVelocityMps;
-        _confirmationWindows = confirmationWindows;
-        reset();
-    }
-
-    void update(float altitudeM, uint32_t timestampMs)
-    {
-        const size_t windowSize = _activeWindowSize;
-
-        // `_nextWriteIndex` always points to the oldest element after a full
-        // circular buffer wraps.  Iterating from it restores chronological order.
-        _altitudeSamplesM[_nextWriteIndex] = altitudeM;
-        _sampleTimestampsMs[_nextWriteIndex] = timestampMs;
-        _nextWriteIndex = (_nextWriteIndex + 1) % windowSize;
-        if (_sampleCount < windowSize) ++_sampleCount;
-
-        // A partially filled regression window has a changing response; do not
-        // use it for apogee decisions. Until then the fit state is the newest
-        // sample (velocity stays 0).
-        if (_sampleCount < windowSize) {
-            _fitAltitudeM = altitudeM;
-            _fitTimestampMs = timestampMs;
-            return;
-        }
-
-        const uint32_t oldestTimestampMs = _sampleTimestampsMs[_nextWriteIndex];
-        float sumTimeS = 0.0f;
-        float sumAltitudeM = 0.0f;
-        float sumTimeSquaredS2 = 0.0f;
-        float sumTimeAltitudeMS = 0.0f;
-
-        for (size_t sampleOffset = 0; sampleOffset < windowSize; ++sampleOffset) {
-            const size_t sampleIndex = (_nextWriteIndex + sampleOffset) % windowSize;
-            // Unsigned subtraction also handles millis() wrap for this short window.
-            const float timeSinceOldestS = static_cast<float>(
-                _sampleTimestampsMs[sampleIndex] - oldestTimestampMs) / 1000.0f;
-            const float sampleAltitudeM = _altitudeSamplesM[sampleIndex];
-
-            sumTimeS += timeSinceOldestS;
-            sumAltitudeM += sampleAltitudeM;
-            sumTimeSquaredS2 += timeSinceOldestS * timeSinceOldestS;
-            sumTimeAltitudeMS += timeSinceOldestS * sampleAltitudeM;
-        }
-
-        // Least-squares slope of altitude over time:
-        //
-        // $$ v = \frac{N\sum(t_i h_i) - \sum t_i \sum h_i}{N\sum(t_i^2) - (\sum t_i)^2} $$
-        //
-        // `timeSinceOldestS` is seconds and altitude is metres, so v is m/s.
-        const float slopeDenominator =
-            (windowSize * sumTimeSquaredS2) - (sumTimeS * sumTimeS);
-        if (slopeDenominator > 0.000001f) {
-            _estimatedVelocityMps =
-                ((windowSize * sumTimeAltitudeMS) - (sumTimeS * sumAltitudeM)) /
-                slopeDenominator;
-
-            // The fitted line at the window centroid: the altitude at the
-            // same instant the slope describes.
-            _fitAltitudeM = sumAltitudeM / static_cast<float>(windowSize);
-            _fitTimestampMs = oldestTimestampMs +
-                static_cast<uint32_t>(1000.0f * sumTimeS / static_cast<float>(windowSize) + 0.5f);
-
-            // Require consecutive descending OLS fits to reject a one-window
-            // noise excursion. The configured threshold remains the definition
-            // of a descending fit (normally a small negative velocity).
-            if (_estimatedVelocityMps <= _apogeeTriggerVelocityMps) {
-                if (_consecutiveDescendingFits < _confirmationWindows) {
-                    ++_consecutiveDescendingFits;
-                }
-            } else {
-                _consecutiveDescendingFits = 0;
-            }
-        }
-    }
-
-    bool isRising() const
-    {
-        // Remain safely "rising" until enough descending fits confirm apogee.
-        return _sampleCount < _activeWindowSize ||
-               _consecutiveDescendingFits < _confirmationWindows;
-    }
-
-    float getVelocity() const { return _estimatedVelocityMps; }
-    /** Altitude of the fitted line at the window centroid, the instant getVelocity() refers to. */
-    float getFitAltitude() const { return _fitAltitudeM; }
-    /** Timestamp of the window centroid, ms. */
-    uint32_t getFitTimestamp() const { return _fitTimestampMs; }
-    bool isReady() const { return _sampleCount >= _activeWindowSize; }
-    void reset()
-    {
-        _nextWriteIndex = 0;
-        _sampleCount = 0;
-        _consecutiveDescendingFits = 0;
-        _estimatedVelocityMps = 0.0f;
-        _fitAltitudeM = 0.0f;
-        _fitTimestampMs = 0;
-    }
-
-private:
-    std::array<float, MaxWindowSize> _altitudeSamplesM;
-    std::array<uint32_t, MaxWindowSize> _sampleTimestampsMs;
-    size_t _nextWriteIndex = 0;
-    size_t _sampleCount = 0;
-    size_t _activeWindowSize = MaxWindowSize;
-    float _apogeeTriggerVelocityMps = -0.5f;
-    uint8_t _confirmationWindows = 3;
-    uint8_t _consecutiveDescendingFits = 0;
-    float _estimatedVelocityMps = 0.0f;
-    float _fitAltitudeM = 0.0f;
-    uint32_t _fitTimestampMs = 0;
-};
-
-/**
  * @brief Task responsible for reading pressure, filtering, and calculating AGL altitude.
  */
 class AltitudeTask : public BaseTask
@@ -608,12 +470,14 @@ private:
     Attitude _attitude;
     SensorCalibration _clb;
     
-    // OLS Apogee Detector: 
-    // Window, sample rate, and trigger velocity come from RuntimeConfig.
-    // We could switch the -0.5 to something positive like 1.0/2.0 to try triggering 
-    // it before the apogee, but we should be carefull at the end of the motor burnout, 
-    // as there is a strong drag force (which should be covered by the RuntimeConfig apogee lockout)
-    OLSApogeeDetector<APOGEE_DETECTOR_MAX_WINDOW> apogeeDetector;
+    // Apogee detection on the EKF vertical velocity: the rocket counts as
+    // descending after `apogee_confirmation_windows` consecutive barometer
+    // samples with vz <= `apogee_trigger_velocity_mps` (both from RuntimeConfig).
+    // A positive trigger fires just before the true apogee; the FSM apogee
+    // lockout covers the post-burnout drag phase. Without a running EKF there
+    // is no velocity, so the rocket stays "rising" and only the FSM
+    // launch-to-apogee timeout can fire.
+    uint8_t _apogeeDescendingSamples = 0;
 
     // Atmospheric Constants
     static constexpr float TEMP_GRADIENT = Atmosphere::TEMP_GRADIENT; // [K/m]
@@ -628,7 +492,9 @@ private:
     float calculateAltitude(float pressure, float pressureRef);
 
     /**
-     * @brief Updates the trend buffer and evaluates if the rocket is still rising.
+     * @brief Counts consecutive EKF samples at or below the apogee trigger velocity.
+     *
+     * @return true while the rocket still counts as rising.
      */
-    void updateRisingTrend(float currentAltitude, uint32_t timestamp);
+    bool updateRisingTrend(float ekfVelocityMps, const AltitudeConfig &cfg);
 };

@@ -56,10 +56,8 @@ void AltitudeTask::taskFunction()
     RuntimeConfig runtimeConfig = runtime_config_get_flight_snapshot();
     TickType_t taskPeriod = pdMS_TO_TICKS(static_cast<uint32_t>(1000.0f / runtimeConfig.altitude.apogee_sample_rate_hz));
     TickType_t lastWakeTime = xTaskGetTickCount();
-    apogeeDetector.configure(runtimeConfig.altitude.apogee_window_size,
-                             runtimeConfig.altitude.apogee_trigger_velocity_mps,
-                             runtimeConfig.altitude.apogee_confirmation_windows);
-    
+    _apogeeDescendingSamples = 0;
+
     // Baseline for the slew rate limiter
     float lastValidPressure = -1.0f;
     uint32_t lastImuTimestamp = 0;
@@ -82,9 +80,6 @@ void AltitudeTask::taskFunction()
     } else {
         LOG_WARNING("AltitudeTask", "Airbrake venting compensation disabled in menuconfig");
     }
-    // Altitude of the previous sample, for the speed of sound of the Mach estimate.
-    float lastAltitudeAglM = 0.0f;
-
     while (running)
     {
         esp_task_wdt_reset();
@@ -97,7 +92,6 @@ void AltitudeTask::taskFunction()
             const bool barometerChanged =
                 updatedConfig.altitude.selected_barometer != runtimeConfig.altitude.selected_barometer;
             const bool detectorChanged = filterChanged || barometerChanged ||
-                updatedConfig.altitude.apogee_window_size != runtimeConfig.altitude.apogee_window_size ||
                 updatedConfig.altitude.apogee_trigger_velocity_mps != runtimeConfig.altitude.apogee_trigger_velocity_mps ||
                 updatedConfig.altitude.apogee_confirmation_windows != runtimeConfig.altitude.apogee_confirmation_windows ||
                 updatedConfig.mission.sea_level_pressure_hpa != runtimeConfig.mission.sea_level_pressure_hpa ||
@@ -126,9 +120,7 @@ void AltitudeTask::taskFunction()
                 lastValidPressure = -1.0f;
             }
             if (detectorChanged) {
-                apogeeDetector.configure(runtimeConfig.altitude.apogee_window_size,
-                                         runtimeConfig.altitude.apogee_trigger_velocity_mps,
-                                         runtimeConfig.altitude.apogee_confirmation_windows);
+                _apogeeDescendingSamples = 0;
                 _max_altitude_read = -1000.0f;
             }
             if (periodChanged) {
@@ -212,12 +204,11 @@ void AltitudeTask::taskFunction()
         // Remove the airbrake venting disturbance before any estimator sees the
         // sample: P_corrected = P_meas - deltaP_hat(M_hat, opening)
         float ventingDpPa = 0.0f;
-        if (ventingTable != nullptr) {
+        if (ventingTable != nullptr && useEkf) {
             const float openingPct = std::clamp(_rocketModel->getCommand().getAirbrakes(), 0.0f, 1.0f) * 100.0f;
-            if (openingPct > 0.0f && (useEkf || apogeeDetector.isReady())) {
-                const float vzForMach = useEkf ? _ekf.getEstimatedVelocity() : apogeeDetector.getVelocity();
-                const float hAglForMach = useEkf ? _ekf.getEstimatedAltitude() : lastAltitudeAglM;
-                const float mach = estimateMach(vzForMach, hAglForMach + runtimeConfig.mission.launch_site_altitude_m);
+            if (openingPct > 0.0f) {
+                const float mach = estimateMach(_ekf.getEstimatedVelocity(),
+                                                _ekf.getEstimatedAltitude() + runtimeConfig.mission.launch_site_altitude_m);
                 ventingDpPa = estimateBaroVentingDpPa(*ventingTable, openingPct, mach);
             }
         }
@@ -287,63 +278,58 @@ void AltitudeTask::taskFunction()
             currentAltitude = calculateAltitude(filteredPressure, seaLevelPressurePa) - runtimeConfig.mission.launch_site_altitude_m;
         }
 
-        lastAltitudeAglM = currentAltitude;
-
-        // Apogee & Trend Detection
-        updateRisingTrend(currentAltitude, baroData.timestamp);
-        
         if (currentAltitude > _max_altitude_read) {
             _max_altitude_read = currentAltitude;
         }
 
-        // Update Model: publish the EKF state once per barometer sample 
-        const float olsVelocity = apogeeDetector.getVelocity();
+        // Update Model: publish the EKF state once per barometer sample.
+        // Without a running EKF (attitude never aligned) only the filtered
+        // barometric altitude is published: the velocity keeps its last
+        // timestamp, so the FSM sees it as stale and falls back to its timeouts,
+        // and the airbrake controller does not run.
         const float publishedAltitude = useEkf ? _ekf.getEstimatedAltitude() : currentAltitude;
-        float currentVelocity = useEkf ? _ekf.getEstimatedVelocity() : olsVelocity;
+        const float currentVelocity = useEkf ? _ekf.getEstimatedVelocity() : 0.0f;
+        const bool isRising = useEkf ? updateRisingTrend(currentVelocity, runtimeConfig.altitude) : true;
+        if (!useEkf) _apogeeDescendingSamples = 0;
 
         _rocketModel->setCurrentHeight(publishedAltitude);
         _rocketModel->setFilteredPressure(filteredPressure);
-        _rocketModel->setHeightGainSpeed(currentVelocity, baroData.timestamp);
-
-        // A time-consistent (altitude, velocity) pair for the airbrake apogee
-        // predictor. The EKF state is the current one, so both values describe
-        // this barometer sample. The OLS fallback pairs the slope with the fitted
-        // altitude at the window centroid, the instant that slope describes.
-        RocketModel::VerticalFitState fitState;
+        _rocketModel->setIsRising(isRising);
         if (useEkf) {
+            _rocketModel->setHeightGainSpeed(currentVelocity, baroData.timestamp);
+
+            // The airbrake apogee predictor needs altitude and velocity at the
+            // same instant: the current EKF state, for this barometer sample.
+            RocketModel::VerticalFitState fitState;
             fitState.altitude_m = publishedAltitude;
             fitState.vertical_velocity_mps = currentVelocity;
             fitState.fit_timestamp_ms = baroData.timestamp;
-        } else {
-            fitState.altitude_m = apogeeDetector.getFitAltitude();
-            fitState.vertical_velocity_mps = olsVelocity;
-            fitState.fit_timestamp_ms = apogeeDetector.getFitTimestamp();
+            fitState.sample_timestamp_ms = baroData.timestamp;
+            _rocketModel->setVerticalFitState(fitState);
         }
-        fitState.sample_timestamp_ms = baroData.timestamp;
-        _rocketModel->setVerticalFitState(fitState);
 
-        // Preserve the exact data consumed by the apogee detector so flight
-        // analysis can compare raw pressure with the filtered estimator input.
+        // Preserve the estimator inputs and outputs so flight analysis can
+        // compare the filtered barometer with the EKF state.
         if (_logger && ++altitudeLogSampleCounter >= ALTITUDE_LOG_INTERVAL_SAMPLES) {
             altitudeLogSampleCounter = 0;
             _logger->logSensorData(AltitudeData{
                 filteredPressure,
                 currentAltitude,
-                olsVelocity,
-                apogeeDetector.isReady(),
-                apogeeDetector.isRising(),
+                currentVelocity,
+                useEkf,
+                isRising,
                 baroData.timestamp,
                 ventingDpPa,
             });
         }
 
-        LOG_EVERY_MS(ALTITUDE_LOG_PERIOD_MS, INFO, "AltitudeTask", "Alt: %0.2f m | Vz: %0.2f m/s | Max: %0.2f m",
-                     currentAltitude, olsVelocity, _max_altitude_read);
-        // EKF vs OLS
+        LOG_EVERY_MS(ALTITUDE_LOG_PERIOD_MS, INFO, "AltitudeTask", "Alt: %0.2f m | Vz: %0.2f m/s | Max: %0.2f m%s",
+                     publishedAltitude, currentVelocity, _max_altitude_read, useEkf ? "" : " (EKF not running)");
+        // EKF vs filtered barometer
         LOG_EVERY_MS(ALTITUDE_LOG_PERIOD_MS, INFO, "AltitudeTask",
-                     "EKF h=%0.2f m v=%0.2f m/s b=%0.3f m/s^2 nis=%0.2f fz=%0.2f | OLS h=%0.2f v=%0.2f",
+                     "EKF h=%0.2f m v=%0.2f m/s b=%0.3f m/s^2 nis=%0.2f fz=%0.2f | baro h=%0.2f",
                      _ekf.getEstimatedAltitude(), _ekf.getEstimatedVelocity(), _ekf.getEstimatedBias(),
-                     _ekf.lastNis(), _attitude.bodyToWorldUp(imuData.acceleration_x, imuData.acceleration_y, imuData.acceleration_z), currentAltitude, olsVelocity);
+                     _ekf.lastNis(), _attitude.bodyToWorldUp(imuData.acceleration_x, imuData.acceleration_y, imuData.acceleration_z), currentAltitude);
 
         const uint32_t sampleAgeMs = Utils::millis() - baroData.timestamp;
         LOG_EVERY_MS(ALTITUDE_DIAGNOSTIC_PERIOD_MS, INFO, "AltitudeTask", "Baro timing: dt=%lu ms age=%lu ms Vz=%0.2f m/s%s",
@@ -361,7 +347,7 @@ void AltitudeTask::onTaskStart()
     // Clear state left over from a previous run so a HIL/ground-test restart
     // (no power cycle) doesn't inherit filter state from the last flight.
     pressureFilter.reset();
-    apogeeDetector.reset();
+    _apogeeDescendingSamples = 0;
     _ekf = ExtKalmanFilter{};   // re-initialized lazily
     _attitude = Attitude{};
     _launched = false;
@@ -382,8 +368,14 @@ float AltitudeTask::calculateAltitude(float pressure, float pressureRef)
     return (tempRef / TEMP_GRADIENT) * (1.0f - powf(pressure / pressureRef, N_INV));
 }
 
-void AltitudeTask::updateRisingTrend(float currentAltitude, uint32_t timestamp)
+bool AltitudeTask::updateRisingTrend(float ekfVelocityMps, const AltitudeConfig &cfg)
 {
-    apogeeDetector.update(currentAltitude, timestamp);
-    _rocketModel->setIsRising(apogeeDetector.isRising());
+    // Consecutive samples guard against a single-sample excursion; a rising
+    // sample restarts the count.
+    if (std::isfinite(ekfVelocityMps) && ekfVelocityMps <= cfg.apogee_trigger_velocity_mps) {
+        if (_apogeeDescendingSamples < cfg.apogee_confirmation_windows) ++_apogeeDescendingSamples;
+    } else {
+        _apogeeDescendingSamples = 0;
+    }
+    return _apogeeDescendingSamples < cfg.apogee_confirmation_windows;
 }

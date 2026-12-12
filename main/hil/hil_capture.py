@@ -958,7 +958,7 @@ def _plot_estimator_vs_truth(
     quantities = (
         # title, unit, FC estimate, truth series, estimate label
         ("Altitude AGL", "m", estimates[:, 2], z_asl - elevation_m, "FC altitude estimate"),
-        ("Vertical velocity", "m/s", estimates[:, 3], _as_array(hil_log, "vz"), "FC OLS velocity"),
+        ("Vertical velocity", "m/s", estimates[:, 3], _as_array(hil_log, "vz"), "FC EKF velocity"),
         ("Pressure", "Pa", estimates[:, 1], true_pressure, "FC filtered pressure"),
     )
 
