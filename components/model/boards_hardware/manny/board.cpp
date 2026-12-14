@@ -95,7 +95,7 @@ MannyBoard::MannyBoard()
       wifi_ssid{},
       wifi_mac_address{},
       _airbrakes_ctl(MANNY_SERVO_PIN, MANNY_SERVO_LEDC_TIMER, MANNY_SERVO_LEDC_CH,
-                     MANNY_SERVO_CLOSED_US, MANNY_SERVO_OPEN_US, MANNY_SERVO_POWER_PIN),
+                     MANNY_SERVO_CLOSED_US, MANNY_SERVO_OPEN_US, MANNY_SERVO_MAX_RATE, MANNY_SERVO_POWER_PIN),
       spi_handler(nullptr) {}
 
 MannyBoard::~MannyBoard() {
