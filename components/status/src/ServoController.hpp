@@ -55,8 +55,8 @@ public:
      * @brief Change the maximum deployment rate at runtime.
      * @param ratePerSec Fraction of full travel per second (0.5f = 50%/s), must be > 0.
      */
-    void setMaxRate(float ratePerSec); 
-    float getMaxRate() const {return _maxRate; }
+    void setMaxRate(float ratePerSec);
+    float getMaxRate() const { return _maxRate; }
 
 private:
     gpio_num_t          _signalPin;
