@@ -10,14 +10,12 @@ static constexpr ledc_mode_t      LEDC_MODE             = LEDC_LOW_SPEED_MODE;
 static constexpr ledc_timer_bit_t SERVO_DUTY_RESOLUTION = LEDC_TIMER_14_BIT;
 // Time between power supply and first pulse
 static constexpr uint32_t         POWER_SETTLE_MS       = 300;
-// Rate limiter update period, one servo PWM period at 100 Hz
-static constexpr uint64_t         RAMP_PERIOD_US        = 10000;
 
 ServoController::ServoController(gpio_num_t signalPin, ledc_timer_t timer, ledc_channel_t channel,
-                                 uint32_t closedUs, uint32_t openUs, float maxRatePerSec,
+                                 uint32_t closedUs, uint32_t openUs,
                                  gpio_num_t powerPin, uint32_t servo_freq)
     : _signalPin(signalPin), _timer(timer), _channel(channel), _powerPin(powerPin), _started(false), _freq(servo_freq), 
-      _closed_us(closedUs), _open_us(openUs), _target(0.0f), _current(0.0f), _maxRate(maxRatePerSec), _lastUpdateUs(0), _rampTimer(nullptr)
+      _closed_us(closedUs), _open_us(openUs)
 {}
 
 bool ServoController::start()
@@ -62,34 +60,6 @@ bool ServoController::start()
     }
 
     _started = true;
-    _current = _target;
-    writeMicroseconds(_closed_us + _current * (_open_us - _closed_us));
-    _lastUpdateUs = esp_timer_get_time();
-
-    esp_timer_create_args_t rampArgs = {};
-    rampArgs.callback = &rampTimerCallback;
-    rampArgs.arg      = this;
-    rampArgs.name     = "servo_ramp";
-    err = esp_timer_create(&rampArgs, &_rampTimer);
-    if (err != ESP_OK) {
-        LOG_ERROR("Servo", "ESP timer create failed: %s", esp_err_to_name(err));
-        if (_powerPin != GPIO_NUM_NC) gpio_reset_pin(_powerPin);
-        ledc_stop(LEDC_MODE, _channel, 0);
-        _started = false;
-        return false;
-    }
-
-    err = esp_timer_start_periodic(_rampTimer, RAMP_PERIOD_US);
-    if (err != ESP_OK) {
-        LOG_ERROR("Servo", "ESP timer start failed: %s", esp_err_to_name(err));
-        esp_timer_delete(_rampTimer);
-        _rampTimer = nullptr;
-        if (_powerPin != GPIO_NUM_NC) gpio_reset_pin(_powerPin);
-        ledc_stop(LEDC_MODE, _channel, 0);
-        _started = false;
-        return false;
-    }
-
     LOG_INFO("Servo", "Servo started at freq %lu", _freq);
     return true;
 }
@@ -110,12 +80,6 @@ void ServoController::writeMicroseconds(uint32_t pulseUs)
 void ServoController::stop()
 {
     if (!_started) return;
-
-    if (_rampTimer != nullptr) {
-        esp_timer_stop(_rampTimer);
-        esp_timer_delete(_rampTimer);
-        _rampTimer = nullptr;
-    }
 
     ledc_stop(LEDC_MODE, _channel, 0);
     gpio_reset_pin(_signalPin);
@@ -141,59 +105,15 @@ bool ServoController::setFrequency(uint32_t new_freq) {
 }
 
 /**
-    * @brief Clamp the requested deployment and store it as the ramp target.
+    * @brief Map a normalized deployment to a servo pulse width.
     * @param deployment 0.0f fully closed, 1.0f fully open.
+    * @return Pulse width in microseconds, linear between the two ends.
     */
 void ServoController::command(float deployment)
 {
     if (deployment < 0.0f || deployment > 1.0f) {
         LOG_WARNING("Servo", "Commanded impossible deployment %f!", deployment);
     };
-
-    float clamped = deployment;
-    if (clamped < 0.0f) clamped = 0.0f;
-    if (clamped > 1.0f) clamped = 1.0f;
-    _target = clamped;
-}
-
-void ServoController::setMaxRate(float ratePerSec) {
-    if (ratePerSec <= 0.0f) {
-        LOG_WARNING("Servo", "Ignored invalid max rate %f", ratePerSec);
-        return;
-    }
-    _maxRate = ratePerSec;
-}
-
-void ServoController::rampTimerCallback(void* arg) {
-    ServoController* servoController = static_cast<ServoController*>(arg);
-    servoController->updateRamp();
-}
-
-void ServoController::updateRamp() {
-    int64_t now;
-    float deltaTime;
-    const float target = _target;
-    const float rate   = _maxRate;
-    float maxStep;
-    float diff;
-
-    now = esp_timer_get_time();
-        
-    if(_current == target) {
-        _lastUpdateUs = now;
-        return;
-    }
-
-    deltaTime = (now - _lastUpdateUs) / 1000000.0F;
-    _lastUpdateUs = now;
-
-    maxStep = rate * deltaTime;
-
-    diff = target - _current;
-
-    if (diff > maxStep) _current += maxStep;
-    else if (diff < -maxStep) _current -= maxStep;
-    else _current = target;
-
-    writeMicroseconds(_closed_us + _current * (_open_us - _closed_us));
+    
+    writeMicroseconds(_closed_us + deployment * (_open_us - _closed_us));
 }

@@ -73,8 +73,6 @@ static constexpr ledc_timer_t   MANNY_SERVO_LEDC_TIMER = LEDC_TIMER_2;
 static constexpr ledc_channel_t MANNY_SERVO_LEDC_CH    = LEDC_CHANNEL_4;
 static constexpr uint32_t       MANNY_SERVO_CLOSED_US  = 1000UL;
 static constexpr uint32_t       MANNY_SERVO_OPEN_US    = 2000UL;
-// Maximum deployment change per seconds
-static constexpr float          MANNY_SERVO_MAX_RATE   = 0.5f;
 // Hardware note: main and drogue outputs are valid only when board supply is 6.4V.
 
 /**
