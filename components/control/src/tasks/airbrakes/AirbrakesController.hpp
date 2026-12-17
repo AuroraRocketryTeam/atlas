@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OpeningMachTable.hpp"
+#include "RampLimiter.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,9 @@ public:
 
     /** Task period */
     static constexpr uint32_t kControlPeriodMs = 50;
+
+    /** Maximum opening change, percent of full travel per second */
+    static constexpr float kMaxOpeningRatePctPerSec = 50.0f;
 
     /**
      * @brief Airbrake drag map Cd(opening, Mach), sized at runtime.
@@ -131,4 +135,5 @@ private:
     float _integrator = 0.0f;
     /** Opening commanded on the previous cycle*/
     float _previousOpeningPct = 0.0f;
+    RampLimiter _rampLimiter { kMaxOpeningRatePctPerSec, 0.0f };
 };

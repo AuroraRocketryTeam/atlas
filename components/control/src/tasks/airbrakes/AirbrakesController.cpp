@@ -37,6 +37,7 @@ void AirbrakesController::reset()
 {
     _integrator = 0.0f;
     _previousOpeningPct = _params.aero != nullptr ? _params.aero->opening_bp_pct[0] : 0.0f;
+    _rampLimiter.reset(_previousOpeningPct);
 }
 
 void AirbrakesController::predictApogee(float openingPct, float altitudeAglM, float verticalVelocityMps,
@@ -124,6 +125,9 @@ AirbrakesController::Outputs AirbrakesController::computeCommand(const Inputs &i
         }
 
         out.opening_pct = std::clamp(saturated * 100.0f, closedPct, fullyOpenPct);
+        
+        // Limit how fast the opening can change, so the next prediction uses the real opening
+        out.opening_pct = _rampLimiter.update(out.opening_pct, (kControlPeriodMs / 1000.0f));
         _previousOpeningPct = out.opening_pct;
     }
 
