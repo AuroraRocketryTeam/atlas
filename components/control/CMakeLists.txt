@@ -44,6 +44,7 @@ idf_component_register(
         esp_wifi
         global
         data
+        middlewares
         model
         rocket_logger
         SD
