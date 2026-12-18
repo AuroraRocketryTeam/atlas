@@ -8,6 +8,7 @@ set(AURORA_HIL_ENABLED OFF)
 set(EXTRA_COMPONENT_DIRS
     # common
     ${CMAKE_SOURCE_DIR}/components/common/data
+    ${CMAKE_SOURCE_DIR}/components/common/middlewares
 
     # top-level components
     ${CMAKE_SOURCE_DIR}/components/control
