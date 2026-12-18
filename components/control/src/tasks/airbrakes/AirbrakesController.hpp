@@ -135,5 +135,6 @@ private:
     float _integrator = 0.0f;
     /** Opening commanded on the previous cycle*/
     float _previousOpeningPct = 0.0f;
+    /** Limits how fast the commanded opening can change */
     RampLimiter _rampLimiter { kMaxOpeningRatePctPerSec, 0.0f };
 };
