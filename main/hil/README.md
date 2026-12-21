@@ -106,9 +106,15 @@ The launcher requires an explicit rocket and sensor profile:
 python hil_rocketpy.py --rocket fred --sensor-profile clean
 python hil_rocketpy.py --rocket fred --sensor-profile noisy
 python hil_rocketpy.py --rocket fred --sensor-profile very_noisy
-python hil_rocketpy.py --rocket fred --sensor-profile RealisticNoise
-python hil_rocketpy.py --rocket fred_ami --sensor-profile RealisticNoise
+python hil_rocketpy.py --rocket fred --sensor-profile realistic_noise
+python hil_rocketpy.py --rocket fred_ami --sensor-profile realistic_noise
+python hil_rocketpy.py --rocket nemesis --sensor-profile realistic_noise
 ```
+
+Every bundled config (`fred`, `fred_ami`, `nemesis`) defines the same four
+profiles: `clean`, `noisy`, `very_noisy` and `realistic_noise`. The last one
+uses BNO055/MS5611 noise levels calibrated from water-rocket flight data
+(no bias, drift or GNSS noise, which could not be identified reliably).
 
 The FRED and FRED_AMI configs currently use the same offline ICON-D2 forecast
 for 14:30 Rome time (13:30 UTC). To fetch a new forecast while online, run:
@@ -135,7 +141,55 @@ Useful options:
 python hil_rocketpy.py --rocket fred --sensor-profile clean --sampling-rate 50
 python hil_rocketpy.py --rocket fred --sensor-profile clean --no-startup-reset
 python hil_rocketpy.py --rocket fred --sensor-profile clean --startup-reset-timeout 30
+python hil_rocketpy.py --rocket nemesis --sensor-profile clean --baro-venting-sigma 0.2
+python hil_rocketpy.py --rocket nemesis --sensor-profile clean --no-baro-venting
 ```
+
+### Airbrake venting disturbance on the barometer
+
+CFD shows that open airbrakes create a high-pressure region that reaches the
+barometer vent holes, so the barometer reads above the free-stream static
+pressure (`Aurora_Rocketry_Airbrakes_Venting_Barometer.pdf`). The simulator
+reproduces this by default. On every flight sample it adds
+
+```
+deltaP ~ N(table(level, Mach), sigma * table(level, Mach))
+```
+
+to the barometer pressure sent to the FC, drawn fresh for each sample:
+
+- **The table** is
+  `components/control/src/tasks/airbrakes/airbrakes_baro_venting_dp_table.csv`
+  (Pa; rows are opening %, columns are Mach 0.1–0.9).
+- **The inputs** are the airbrake level RocketPy is applying and the
+  free-stream Mach, wind included.
+- **Outside the table:**
+  - below Mach 0.1, deltaP falls linearly to 0 at Mach 0;
+  - above Mach 0.9, the last column is held and a warning is printed once.
+- **With the brakes closed**, deltaP is exactly 0, so calibration and landed
+  samples are unaffected.
+
+`--baro-venting-sigma` sets sigma (a fraction of the table value; default 0.10)
+and `--no-baro-venting` turns the effect off. Captures log `mach` and
+`baro_venting_dp_pa` per sample plus a `baro_venting` metadata block. The
+estimator plot draws "real + airbrake venting ΔP" in the pressure panel.
+
+`hil_capture.py` also opens an *Altitude AGL: clean vs filtered vs
+compensated* figure covering the coast from just before the brakes first open
+to just after apogee. It shows four series:
+
+- clean altitude, the simulator truth;
+- the raw sent pressure, venting included, converted to altitude;
+- the FC median filter replayed offline on the sent pressure, uncompensated;
+- the same replay with the venting removed exactly (ideal compensation);
+- the FC's own compensated estimate.
+
+The replay recovers the FC's median window and its pressure-to-altitude
+reference from the FC's own output, so the replayed series are exact. Below
+them, an error panel against the clean altitude and the airbrake level with
+the ΔP the simulator added. Judge the compensation against the ideal-
+compensation curve, not against zero: the ideal curve keeps the median filter's
+lag, which no compensation can remove.
 
 The firmware's `HilSimulationTask` accepts fresh readings for both barometers at
 18 Hz in simulated time (`HIL_BAROMETER_RATE_HZ`), for every sensor profile and
@@ -144,7 +198,7 @@ pressure, temperature and timestamp, so altitude processing and HIL calibration
 do not consume a held reading twice. Each accepted barometer reading is queued
 for recording once.
 
-Keep `--sampling-rate 50` with `RealisticNoise`: its coefficients are calibrated
+Keep `--sampling-rate 50` with `realistic_noise`: its coefficients are calibrated
 for noise generation at 50 Hz. The receiver selects individual noisy samples
 without averaging them. On the 20 ms packet grid, accepted barometer readings
 have 40/60 ms spacing, averaging 18 Hz; missed time slots are not replayed.
@@ -437,7 +491,13 @@ Message types:
 1 MSG_TYPE_SIM_INPUT
 2 MSG_TYPE_FC_COMMAND
 3 MSG_TYPE_SIM_RESET
+4 MSG_TYPE_SIM_RECOVERED_ACK
 ```
+
+`MSG_TYPE_SIM_RECOVERED_ACK` (empty payload) closes the run: the communication
+thread sends it right after handling the FC command that reports `RECOVERED`.
+The FC holds its post-recovery reboot until the ACK arrives (or the connection
+ends), so the final `RECOVERED` reply is never lost to the restart.
 
 The communication thread uses a one-slot mailbox:
 
@@ -622,7 +682,8 @@ Currently present behavior:
 - supports `single_main_at_apogee` and `drogue_then_main` recovery modes;
 - progresses through `APOGEE -> STABILIZATION -> DECELERATION -> LANDING -> RECOVERED`;
 - treats `RECOVERED` as terminal until reset;
-- resets and closes the connection on `MSG_TYPE_SIM_RESET`.
+- resets and closes the connection on `MSG_TYPE_SIM_RESET`;
+- closes the connection on `MSG_TYPE_SIM_RECOVERED_ACK`, emulating the FC reboot.
 
 ## Fail-fast policy
 

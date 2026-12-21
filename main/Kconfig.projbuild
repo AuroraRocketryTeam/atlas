@@ -28,6 +28,22 @@ menu "Atlas Configuration"
 
 endmenu
 
+menu "Airbrakes"
+
+    config AIRBRAKES_BARO_VENTING_COMPENSATION
+        bool "Compensate the barometer for the airbrake venting disturbance"
+        default y
+        help
+            Open airbrakes raise the pressure at the barometer vent holes, so the
+            barometer reads high and the altitude low. When enabled, AltitudeTask
+            subtracts the CFD estimate deltaP(opening, Mach) from
+            airbrakes_baro_venting_dp_table.csv from every barometer sample,
+            using the commanded airbrake opening and the Mach estimated from the
+            OLS vertical velocity. A malformed table then blocks
+            ready-for-launch. Disable only to compare against uncompensated runs.
+
+endmenu
+
 menu "Telemetry link"
 
     choice TELEMETRY_LINK
