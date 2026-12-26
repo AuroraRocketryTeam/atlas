@@ -530,7 +530,10 @@
 
           // [Pa/sqrt(Hz)]
           "noise_density": "=$_rms_pa / sqrt($_sampling_rate_hz)",
-          "noise_variance": 1.0
+          "noise_variance": 1.0,
+
+          // Temperature reading noise [K], from the FRED flight log.
+          "_temperature_noise_k": 0.006
         },
 
         // GNSS inherits from clean; no GNSS noise calibration available.
