@@ -44,7 +44,7 @@ static portMUX_TYPE s_config_mux = portMUX_INITIALIZER_UNLOCKED;
  */
 
 /** Schema of the RuntimeConfig layout below; bump with every layout change. */
-static constexpr uint32_t RUNTIME_CONFIG_SCHEMA_VERSION = 11;
+static constexpr uint32_t RUNTIME_CONFIG_SCHEMA_VERSION = 12;
 
 /**
  * @brief Airbrake defaults from the GNC Simulink support script
@@ -82,6 +82,7 @@ static RuntimeConfig make_default_config()
     snprintf(cfg.mission.operator_note, sizeof(cfg.mission.operator_note), "%s", "Ground services runtime config");
     cfg.mission.launch_site_altitude_m = SEA_LEVEL;
     cfg.mission.sea_level_pressure_hpa = SEA_LEVEL_PRESSURE_HPA;
+    cfg.launch_site_temperature_c = ISA_T0_K - 273.15f;
     cfg.flight.liftoff_accel_threshold_mps2 = LIFTOFF_ACCELERATION_THRESHOLD;
     cfg.flight.liftoff_timeout_ms = LIFTOFF_TIMEOUT_MS;
     cfg.flight.apogee_lockout_ms = APOGEE_LOCKOUT_MS;
@@ -177,7 +178,8 @@ static uint32_t compute_checksum(RuntimeConfig cfg)
  * struct with the predictive controller's config and appended EkfConfig.
  * Schema 11 removed AltitudeConfig::apogee_window_size together with the OLS
  * apogee detector. Both breaks shift every later field, so older blobs must be
- * decoded with these layouts, not RuntimeConfig.
+ * decoded with these layouts, not RuntimeConfig. Schema 11 is a prefix of
+ * schema 12, which appended launch_site_temperature_c.
  */
 struct LegacyAltitudeConfigV10 {
     uint32_t filter_window;
@@ -299,8 +301,23 @@ static bool migrate_v10_config(const uint8_t *blob, size_t size, RuntimeConfig *
     return true;
 }
 
+/** Decode a schema 11 blob: a prefix of the current layout, every value is kept. */
+static bool migrate_v11_config(const uint8_t *blob, size_t size, RuntimeConfig *out)
+{
+    if (size != offsetof(RuntimeConfig, launch_site_temperature_c) ||
+        !legacy_checksum_ok(blob, size, offsetof(RuntimeConfig, checksum))) {
+        return false;
+    }
+    RuntimeConfig cfg = make_default_config();
+    memcpy(&cfg, blob, size);
+    cfg.schema_version = RUNTIME_CONFIG_SCHEMA_VERSION;
+    cfg.config_locked = false;
+    *out = cfg;
+    return true;
+}
+
 /**
- * @brief Decode a schema 6-10 blob into the current layout.
+ * @brief Decode a schema 6-11 blob into the current layout.
  *
  * Fields that did not exist in the stored schema take firmware defaults. For
  * schemas 6-9 the airbrake section always takes defaults: those values
@@ -315,6 +332,7 @@ static bool migrate_legacy_config(const uint8_t *blob, size_t size, RuntimeConfi
     uint32_t schemaVersion = 0;
     if (size < sizeof(schemaVersion)) return false;
     memcpy(&schemaVersion, blob, sizeof(schemaVersion));
+    if (schemaVersion == 11) return migrate_v11_config(blob, size, out);
     if (schemaVersion == 10) return migrate_v10_config(blob, size, out);
 
     RuntimeConfigV9 legacy = {};
@@ -466,6 +484,9 @@ esp_err_t runtime_config_validate_each(const RuntimeConfig *cfg, RuntimeConfigVa
     if (!std::isfinite(cfg->mission.launch_site_altitude_m) || cfg->mission.launch_site_altitude_m < 0.0f || cfg->mission.launch_site_altitude_m > 6000.0f) {
         error("environment.launch_site_altitude_m", "Launch site altitude must be between 0 and 6000 m");
     }
+    if (!std::isfinite(cfg->launch_site_temperature_c) || cfg->launch_site_temperature_c < -40.0f || cfg->launch_site_temperature_c > 85.0f) {
+        error("environment.launch_site_temperature_c", "Launch site air temperature must be between -40 and 85 C");
+    }
     if (!std::isfinite(cfg->mission.sea_level_pressure_hpa) || cfg->mission.sea_level_pressure_hpa < 850.0f || cfg->mission.sea_level_pressure_hpa > 1100.0f) {
         error("environment.sea_level_pressure_hpa", "Sea-level pressure must be between 850 and 1100 hPa");
     }
@@ -606,6 +627,15 @@ esp_err_t runtime_config_record_flight_files(const char *flight_filename,
     // Recorder metadata is not a flight parameter. Persist only these two
     // internally generated fields without opening the normal locked write path.
     return persist_config(&config);
+}
+
+esp_err_t runtime_config_set_launch_site_temperature(float temperatureC)
+{
+    RuntimeConfig config;
+    if (runtime_config_get(&config) != ESP_OK) return ESP_ERR_INVALID_STATE;
+    config.launch_site_temperature_c = temperatureC;
+    config.config_revision++;
+    return runtime_config_save(&config);
 }
 
 /**
@@ -872,6 +902,7 @@ esp_err_t runtime_config_update_from_json(const char *json, RuntimeConfig *updat
     json_get_string(json, "launch_site", cfg.mission.launch_site, sizeof(cfg.mission.launch_site));
     json_get_string(json, "operator_note", cfg.mission.operator_note, sizeof(cfg.mission.operator_note));
     if (json_update_float_if_present(json, "launch_site_altitude_m", &cfg.mission.launch_site_altitude_m) != ESP_OK) return ESP_ERR_INVALID_ARG;
+    if (json_update_float_if_present(json, "launch_site_temperature_c", &cfg.launch_site_temperature_c) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "sea_level_pressure_hpa", &cfg.mission.sea_level_pressure_hpa) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "main_altitude_threshold_m", &cfg.flight.main_altitude_threshold_m) != ESP_OK) return ESP_ERR_INVALID_ARG;
     if (json_update_float_if_present(json, "liftoff_accel_threshold_mps2", &cfg.flight.liftoff_accel_threshold_mps2) != ESP_OK) return ESP_ERR_INVALID_ARG;
@@ -985,13 +1016,14 @@ esp_err_t runtime_config_import_from_json(const char *json, RuntimeConfig *updat
     if (root == nullptr) return ESP_ERR_INVALID_ARG;
     const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "recovery_mode");
     const char *mode_name = cJSON_IsString(mode) ? mode->valuestring : nullptr;
-    // One schema key and 42 persisted values. Reject missing, duplicate, and extra fields.
-    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 43 &&
+    // One schema key and 43 persisted values. Reject missing, duplicate, and extra fields.
+    bool valid = cJSON_IsObject(root) && cJSON_GetArraySize(root) == 44 &&
         import_uint(root, "schema_version", &cfg.schema_version) &&
         import_string(root, "rocket_name", cfg.mission.rocket_name, sizeof(cfg.mission.rocket_name)) &&
         import_string(root, "launch_site", cfg.mission.launch_site, sizeof(cfg.mission.launch_site)) &&
         import_string(root, "operator_note", cfg.mission.operator_note, sizeof(cfg.mission.operator_note)) &&
         import_float(root, "launch_site_altitude_m", &cfg.mission.launch_site_altitude_m) &&
+        import_float(root, "launch_site_temperature_c", &cfg.launch_site_temperature_c) &&
         import_float(root, "sea_level_pressure_hpa", &cfg.mission.sea_level_pressure_hpa) &&
         import_float(root, "liftoff_accel_threshold_mps2", &cfg.flight.liftoff_accel_threshold_mps2) &&
         import_uint(root, "liftoff_timeout_ms", &cfg.flight.liftoff_timeout_ms) &&
@@ -1100,7 +1132,7 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
         "{\"ok\":true,\"schema_version\":%lu,\"config_revision\":%lu,\"checksum\":%lu,"
         "\"config_locked\":%s,\"flight_log_filename\":\"%s\",\"last_flight_log_filename\":\"%s\","
         "\"rocket_name\":\"%s\",\"launch_site\":\"%s\",\"operator_note\":\"%s\","
-        "\"launch_site_altitude_m\":%.9g,\"sea_level_pressure_hpa\":%.9g,"
+        "\"launch_site_altitude_m\":%.9g,\"launch_site_temperature_c\":%.9g,\"sea_level_pressure_hpa\":%.9g,"
         "\"liftoff_accel_threshold_mps2\":%.9g,\"liftoff_timeout_ms\":%lu,"
         "\"apogee_lockout_ms\":%lu,\"drogue_apogee_timeout_ms\":%lu,"
         "\"main_altitude_threshold_m\":%.9g,"
@@ -1134,6 +1166,7 @@ esp_err_t runtime_config_to_json(const RuntimeConfig *cfg, char *out, size_t out
         cfg->storage_logging.last_flight_filename,
         rocketNameJson, launchSiteJson, operatorNoteJson,
         static_cast<double>(cfg->mission.launch_site_altitude_m),
+        static_cast<double>(cfg->launch_site_temperature_c),
         static_cast<double>(cfg->mission.sea_level_pressure_hpa),
         static_cast<double>(cfg->flight.liftoff_accel_threshold_mps2),
         static_cast<unsigned long>(cfg->flight.liftoff_timeout_ms),
@@ -1203,6 +1236,7 @@ const char *runtime_config_schema_json()
         "{\"key\":\"launch_site\",\"label\":\"Launch site\",\"group\":\"Identity\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true,\"description\":\"Human-readable launch location.\"},"
         "{\"key\":\"operator_note\",\"label\":\"Operator note\",\"group\":\"Identity\",\"source\":\"RuntimeConfig / NVS\",\"editable\":true,\"locked_after_ready\":true,\"description\":\"Short mission note stored with the configuration.\"},"
         "{\"key\":\"launch_site_altitude_m\",\"label\":\"Launch site altitude\",\"group\":\"Environment\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m ASL\",\"editable\":true,\"locked_after_ready\":true,\"min\":0,\"max\":6000,\"description\":\"Launch site elevation above sea level.\"},"
+        "{\"key\":\"launch_site_temperature_c\",\"label\":\"Launch site air temperature\",\"group\":\"Environment\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"C\",\"editable\":true,\"locked_after_ready\":true,\"min\":-40,\"max\":85,\"description\":\"Used for altitude. Filled from the barometer at every boot, which reads warmer than the air: correct it with a thermometer.\"},"
         "{\"key\":\"sea_level_pressure_hpa\",\"label\":\"Sea-level pressure\",\"group\":\"Environment\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"hPa\",\"editable\":true,\"locked_after_ready\":true,\"min\":850,\"max\":1100,\"description\":\"QNH reference for altitude calculations.\"},"
         "{\"key\":\"liftoff_accel_threshold_mps2\",\"label\":\"Liftoff acceleration threshold\",\"group\":\"Mission Flight\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"m/s^2\",\"editable\":true,\"locked_after_ready\":true,\"min\":10,\"max\":150,\"description\":\"Acceleration magnitude required before liftoff timing starts.\"},"
         "{\"key\":\"liftoff_timeout_ms\",\"label\":\"Liftoff debounce\",\"group\":\"Mission Flight\",\"source\":\"RuntimeConfig / NVS\",\"unit\":\"ms\",\"editable\":true,\"locked_after_ready\":true,\"min\":20,\"max\":10000,\"description\":\"Time the liftoff acceleration threshold must remain exceeded.\"},"

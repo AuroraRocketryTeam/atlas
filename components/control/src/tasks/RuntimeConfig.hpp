@@ -109,6 +109,7 @@ struct RuntimeConfig {
     ActuatorConfig actuators;
     FlightTransitionConfig flight_transitions;
     EkfConfig kalman;
+    float launch_site_temperature_c;
 };
 
 struct RuntimeConfigValidationItem {
@@ -127,6 +128,14 @@ struct RuntimeConfigValidationItem {
  * all validation rules stay in runtime_config_validate_each().
  */
 using RuntimeConfigValidationCallback = void (*)(const RuntimeConfigValidationItem &item, void *ctx);
+
+/**
+ * @brief Auto-fill the launch site air temperature with the calibration reading.
+ *
+ * Called once per boot; the operator can correct the value until the flight
+ * lock. A locked config keeps its value.
+ */
+esp_err_t runtime_config_set_launch_site_temperature(float temperatureC);
 
 /**
  * @brief Load RuntimeConfig from NVS or create defaults.
