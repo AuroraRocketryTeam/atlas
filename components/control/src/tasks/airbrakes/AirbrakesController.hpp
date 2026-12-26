@@ -30,7 +30,7 @@ public:
     
     /** Proportional and Integral gains*/
     static constexpr float kKp = 0.002f;
-    static constexpr float kKi = 0.008f;
+    static constexpr float kKi = 0.016f;
 
     /** Task period */
     static constexpr uint32_t kControlPeriodMs = 50;
