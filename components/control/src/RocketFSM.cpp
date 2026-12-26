@@ -1101,7 +1101,17 @@ void RocketFSM::checkTransitions()
                 _rocketModel->addBarometerSample(outBaroData.pressure);
             }
 
+            const bool wasTemperatureZeroed = _rocketModel->isTemperatureZeroed();
             _rocketModel->addTemperatureSample(outBaroData.temperature + 273.15f);
+            if (!wasTemperatureZeroed && _rocketModel->isTemperatureZeroed())
+            {
+                const float temperatureC = _rocketModel->getLaunchpadBaseTemperature() - 273.15f;
+                const esp_err_t err = runtime_config_set_launch_site_temperature(temperatureC);
+                if (err == ESP_OK)
+                    LOG_INFO("RocketFSM", "Launch site temperature set to %.2f C from the barometer", temperatureC);
+                else
+                    LOG_WARNING("RocketFSM", "Launch site temperature not updated: %s", esp_err_to_name(err));
+            }
         }
 
         const bool isBaroReady = _rocketModel->isBarometerZeroed();
