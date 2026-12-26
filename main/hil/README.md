@@ -95,7 +95,9 @@ python hil_rocketpy.py --rocket nemesis --sensor-profile realistic_noise
 Every bundled config (`fred`, `fred_ami`, `nemesis`) defines the same four
 profiles: `clean`, `noisy`, `very_noisy` and `realistic_noise`. The last one
 uses BNO055/MS5611 noise levels calibrated from water-rocket flight data
-(no bias, drift or GNSS noise, which could not be identified reliably).
+(no bias, drift or GNSS noise, which could not be identified reliably), and
+0.006 K of barometer temperature noise. The simulated barometer reads the air
+temperature; a real one can read warmer.
 
 The FRED and FRED_AMI configs currently use the same offline ICON-D2 forecast
 for 14:30 Rome time (13:30 UTC). To fetch a new forecast while online, run:
@@ -124,7 +126,12 @@ python hil_rocketpy.py --rocket fred --sensor-profile clean --no-startup-reset
 python hil_rocketpy.py --rocket fred --sensor-profile clean --startup-reset-timeout 30
 python hil_rocketpy.py --rocket nemesis --sensor-profile clean --baro-venting-sigma 0.2
 python hil_rocketpy.py --rocket nemesis --sensor-profile clean --no-baro-venting
+python hil_rocketpy.py --rocket nemesis --sensor-profile realistic_noise --baro-venting-bias 0.3
+python hil_rocketpy.py --rocket nemesis --sensor-profile realistic_noise --seed 1234
 ```
+
+Every run uses a new random seed for all the noise. It is printed at startup and
+is the first field of the capture; `--seed` repeats the same random values.
 
 ### Airbrake venting disturbance on the barometer
 
@@ -134,7 +141,8 @@ pressure (`Aurora_Rocketry_Airbrakes_Venting_Barometer.pdf`). The simulator
 reproduces this by default. On every flight sample it adds
 
 ```
-deltaP ~ N(table(level, Mach), sigma * table(level, Mach))
+mean   = table(level, Mach) * (1 + bias)
+deltaP ~ N(mean, sigma * mean)
 ```
 
 to the barometer pressure sent to the FC, drawn fresh for each sample:
@@ -142,6 +150,8 @@ to the barometer pressure sent to the FC, drawn fresh for each sample:
 - **The table** is
   `components/control/src/tasks/airbrakes/airbrakes_baro_venting_dp_table.csv`
   (Pa; rows are opening %, columns are Mach 0.1–0.9).
+- **The bias** is constant within a run and random between runs (5% standard
+  deviation), because the CFD table is not exact and the FC compensates with it.
 - **The inputs** are the airbrake level RocketPy is applying and the
   free-stream Mach, wind included.
 - **Outside the table:**
@@ -510,7 +520,7 @@ After RocketPy lands, stationary samples use the final landing position and
 attitude and the same RocketPy sensor noise models as calibration and flight.
 The FC still receives 50 Hz packets and samples the barometer at 18 Hz.
 If `RECOVERED` is not reported within 65 seconds of stationary samples, the
-launcher raises a timeout instead of marking the flight recovered.
+launcher prints a warning and still saves the capture.
 
 ### Simulator input packet
 

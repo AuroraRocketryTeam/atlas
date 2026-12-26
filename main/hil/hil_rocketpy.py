@@ -14,8 +14,6 @@ import time
 from pathlib import Path
 import numpy as np
 
-np.random.seed(seed=42)  # For reproducible calibration results
-
 from rocketpy import Environment, Flight, Rocket, SolidMotor
 from rocketpy import Accelerometer
 from rocketpy import Barometer
@@ -234,11 +232,31 @@ parser.add_argument(
     default=0.10,
     help=(
         "Standard deviation of the venting disturbance as a fraction of its table "
-        "mean: each sample adds deltaP ~ N(table, sigma * table). Default: 0.10."
+        "mean: each sample adds deltaP ~ N(mean, sigma * mean). Default: 0.10."
     ),
+)
+parser.add_argument(
+    "--baro-venting-bias",
+    type=float,
+    default=None,
+    help=(
+        "Error of the venting table, constant for the whole run: mean = table * (1 + bias). "
+        "Default: random at each run, N(0, 0.05)."
+    ),
+)
+parser.add_argument(
+    "--seed",
+    type=int,
+    default=None,
+    help="Seed of all the simulator randomness, to repeat a run. Default: random, saved in the capture.",
 )
 
 args = parser.parse_args()
+
+# One seed for everything random: sensor noise, venting noise and venting bias.
+seed = args.seed if args.seed is not None else int(np.random.default_rng().integers(2**32))
+np.random.seed(seed)
+print(f"Random seed... {seed}")
 
 rocket_model = args.rocket.strip().lower()
 sampling_rate = args.sampling_rate
@@ -247,6 +265,10 @@ startup_reset_enabled = not args.no_startup_reset
 startup_reset_timeout_s = args.startup_reset_timeout
 baro_venting_enabled = not args.no_baro_venting
 baro_venting_sigma_rel = args.baro_venting_sigma
+baro_venting_bias = (
+    args.baro_venting_bias if args.baro_venting_bias is not None
+    else float(np.random.normal(0.0, 0.05))
+)
 
 CONFIG_DIR = BASE_DIR / "config" / rocket_model
 CONFIG_PATH = CONFIG_DIR / f"{rocket_model}_rocketpy_config.jsonc"
@@ -442,6 +464,8 @@ for prepared_sensor in prepared_sensor_configs:
             effective_orientation_matrix
         )
 
+    # Each sensor has its own generator
+    sensor_constructor_kwargs["seed"] = [seed, len(selected_sensor_instances)]
     sensor = SENSOR_CLASSES[prepared_sensor.sensor_type](
         **sensor_constructor_kwargs
     )
@@ -450,9 +474,19 @@ for prepared_sensor in prepared_sensor_configs:
     selected_sensor_instances[prepared_sensor.sensor_type] = sensor
     selected_sensor_metadata[prepared_sensor.sensor_type] = sensor_metadata
 
+barometer_profile = cfg["Sensors"]["_profiles"][selected_sensor_profile_name].get("Barometer", {})
+barometer_temperature_noise_k = float(barometer_profile.get("_temperature_noise_k", 0.0))
+
+
+def barometer_temperature_k(air_temperature_k):
+    """Air temperature plus the barometer's temperature noise."""
+    return air_temperature_k + float(np.random.normal(0.0, barometer_temperature_noise_k))
+
+
 print(f"Sensors... READY ({selected_sensor_profile_name})")
 if baro_venting_enabled:
-    print(f"Barometer airbrake venting... ON (deltaP ~ N(table, {baro_venting_sigma_rel:.0%} of table))")
+    print(f"Barometer airbrake venting... ON (table {baro_venting_bias:+.1%} for this run, "
+          f"{baro_venting_sigma_rel:.0%} noise per sample)")
 else:
     print("Barometer airbrake venting... OFF (--no-baro-venting)")
 
@@ -645,8 +679,8 @@ def baro_venting_mean_dp_pa(level, mach):
 
 
 def sample_baro_venting_dp_pa(level, mach):
-    """One venting deltaP draw [Pa]: N(table mean, sigma_rel * table mean), 0 when closed."""
-    mean_dp_pa = baro_venting_mean_dp_pa(level, mach)
+    """One venting deltaP draw [Pa]: N(mean, sigma_rel * mean), with mean = table * (1 + run bias); 0 when closed."""
+    mean_dp_pa = baro_venting_mean_dp_pa(level, mach) * (1.0 + baro_venting_bias)
     if mean_dp_pa <= 0.0:
         return 0.0
     return float(np.random.normal(mean_dp_pa, baro_venting_sigma_rel * mean_dp_pa))
@@ -867,6 +901,7 @@ def enqueue_data(rocketpy_time_s, state, sensors):
         temperature_k = require_callback_float(sensors, "temperature", "sensors")
     else:
         temperature_k = environment_temperature_at_asl_m(altitude_m) # since altitude_m could be noisy, also the temperature will be noisy.
+    temperature_k = barometer_temperature_k(temperature_k)
 
     # Airbrake venting: open brakes raise the pressure at the barometer vent holes
     mach = freestream_mach(z, vx, vy, vz)
@@ -1255,7 +1290,7 @@ def _apply_stationary_sensor_models(
     )
 
     # NOTE: this is a fallback for RocketPy versions that do not provide temperature in the callback.
-    noisy_temperature_k = environment_temperature_at_asl_m(noisy_altitude_m)
+    noisy_temperature_k = barometer_temperature_k(environment_temperature_at_asl_m(noisy_altitude_m))
 
     return (
         float(noisy_accel_x_m_s2),
@@ -1660,10 +1695,9 @@ def run_postflight_recovery(mailbox, rate_hz):
                   f"of stationary samples")
             return sample_index + 1
 
-    raise TimeoutError(
-        f"FC remained in {fsm_name} after {POSTFLIGHT_MAX_DURATION_S}s "
-        "of stationary postflight samples"
-    )
+    # Keep the capture, it shows why the FC did not recover
+    print(f"[POSTFLIGHT] WARNING: FC remained in {fsm_name} after {POSTFLIGHT_MAX_DURATION_S}s")
+    return POSTFLIGHT_MAX_DURATION_S * rate_hz
 
 
 mailbox = hil_communication.OneSlotMailbox()
@@ -1773,6 +1807,7 @@ def build_capture_metadata():
     flight_args = prepare_rocketpy_kwargs(require_config_section(cfg, "Flight"), CONFIG_DIR)
 
     metadata = {
+        "seed": seed,
         "rocket": rocket_model,
         "config_path": str(CONFIG_PATH),
         "sampling_rate_hz": sampling_rate,
@@ -1788,6 +1823,7 @@ def build_capture_metadata():
         "simulation_start_date_utc": environment_set_date,
         "environment_calls": environment_applied_calls,
         "sensor_profile": selected_sensor_profile_name,
+        "barometer_temperature_noise_k": barometer_temperature_noise_k,
         "sensors": selected_sensor_metadata,
         "startup_reset_enabled": startup_reset_enabled,
         "startup_reset_timeout_s": startup_reset_timeout_s,
@@ -1804,7 +1840,8 @@ def build_capture_metadata():
         "baro_venting": {
             "enabled": baro_venting_enabled,
             "sigma_rel": baro_venting_sigma_rel,
-            "model": "pressure_pa += N(dp_table(level, mach), sigma_rel * dp_table(level, mach)) per sample",
+            "run_bias_rel": baro_venting_bias,
+            "model": "pressure_pa += N(m, sigma_rel * m) per sample, m = dp_table(level, mach) * (1 + run_bias_rel)",
             "table_csv": str(AIRBRAKES_BARO_VENTING_CSV),
             "opening_bp_pct": VENTING_OPENING_BP_PCT.tolist(),
             "mach_bp": VENTING_MACH_BP.tolist(),
