@@ -478,7 +478,6 @@ private:
 
     // Atmospheric Constants
     static constexpr float TEMP_GRADIENT = Atmosphere::TEMP_GRADIENT; // [K/m]
-    static constexpr float TEMP_REF      = Atmosphere::TEMP_REF;      // [K]
 
     // Precomputed inverse exponent for the altitude formula
     static constexpr float N_INV = Atmosphere::N_INV;
@@ -486,7 +485,7 @@ private:
     /**
      * @brief Calculates altitude using the hypsometric formula.
      */
-    float calculateAltitude(float pressure, float pressureRef);
+    float calculateAltitude(float pressure, float pressureRef, float temperatureRefK);
 
     /**
      * @brief Counts consecutive EKF samples at or below the apogee trigger velocity.

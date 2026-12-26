@@ -95,13 +95,15 @@ void AltitudeTask::taskFunction()
                 updatedConfig.altitude.apogee_trigger_velocity_mps != runtimeConfig.altitude.apogee_trigger_velocity_mps ||
                 updatedConfig.altitude.apogee_confirmation_windows != runtimeConfig.altitude.apogee_confirmation_windows ||
                 updatedConfig.mission.sea_level_pressure_hpa != runtimeConfig.mission.sea_level_pressure_hpa ||
-                updatedConfig.mission.launch_site_altitude_m != runtimeConfig.mission.launch_site_altitude_m;
+                updatedConfig.mission.launch_site_altitude_m != runtimeConfig.mission.launch_site_altitude_m ||
+                updatedConfig.launch_site_temperature_c != runtimeConfig.launch_site_temperature_c;
             const bool periodChanged =
                 updatedConfig.altitude.apogee_sample_rate_hz != runtimeConfig.altitude.apogee_sample_rate_hz;
 
             const bool atmosphereChanged =
                 updatedConfig.mission.sea_level_pressure_hpa != runtimeConfig.mission.sea_level_pressure_hpa ||
-                updatedConfig.mission.launch_site_altitude_m != runtimeConfig.mission.launch_site_altitude_m;
+                updatedConfig.mission.launch_site_altitude_m != runtimeConfig.mission.launch_site_altitude_m ||
+                updatedConfig.launch_site_temperature_c != runtimeConfig.launch_site_temperature_c;
 
             const bool ekfChanged = 
                 updatedConfig.kalman.sigma_acc != runtimeConfig.kalman.sigma_acc ||
@@ -214,6 +216,9 @@ void AltitudeTask::taskFunction()
         }
         const float compensatedPressure = baroData.pressure - ventingDpPa;
 
+        // Pad air temperature, shared by the EKF and calculateAltitude()
+        const float tRef = runtimeConfig.launch_site_temperature_c + 273.15f;
+
         // --- EKF update: once per NEW barometer sample, with the venting-compensated pressure ---
         // (the duplicate check above guarantees this sample has not been fused yet;
         {
@@ -225,14 +230,11 @@ void AltitudeTask::taskFunction()
                 pRef = runtimeConfig.mission.sea_level_pressure_hpa * 100.0f;
                 hOff = runtimeConfig.mission.launch_site_altitude_m;
             }
-            // Same temperature reference as calculateAltitude()
-            const float tRef = _rocketModel->isTemperatureZeroed()
-                ? _rocketModel->getLaunchpadBaseTemperature() : TEMP_REF;
 
             if (!_ekf.isInitialized()) {
                 // Lazy init: seed h from this sample so the first innovation is ~0
                 _ekf.setAtmosphere(pRef, tRef, hOff);
-                _ekf.init(calculateAltitude(compensatedPressure, pRef) - hOff, 0.0f, 0.0f,
+                _ekf.init(calculateAltitude(compensatedPressure, pRef, tRef) - hOff, 0.0f, 0.0f,
                           runtimeConfig.kalman.P0_h, runtimeConfig.kalman.P0_v, runtimeConfig.kalman.P0_bias,
                           runtimeConfig.kalman.sigma_acc, runtimeConfig.kalman.sigma_baro, runtimeConfig.kalman.sigma_bias);
                 LOG_INFO("AltitudeTask", "EKF initialized: h0=%.2f m pRef=%.1f Pa tRef=%.2f K", _ekf.getEstimatedAltitude(), pRef, tRef);
@@ -272,10 +274,10 @@ void AltitudeTask::taskFunction()
         // Altitude Calculation
         float currentAltitude = 0.0f;
         if (_rocketModel->isBarometerZeroed()) {
-            currentAltitude = calculateAltitude(filteredPressure, _rocketModel->getLaunchpadBasePressure());
+            currentAltitude = calculateAltitude(filteredPressure, _rocketModel->getLaunchpadBasePressure(), tRef);
         } else {
             const float seaLevelPressurePa = runtimeConfig.mission.sea_level_pressure_hpa * 100.0f;
-            currentAltitude = calculateAltitude(filteredPressure, seaLevelPressurePa) - runtimeConfig.mission.launch_site_altitude_m;
+            currentAltitude = calculateAltitude(filteredPressure, seaLevelPressurePa, tRef) - runtimeConfig.mission.launch_site_altitude_m;
         }
 
         if (currentAltitude > _max_altitude_read) {
@@ -356,16 +358,11 @@ void AltitudeTask::onTaskStart()
     LOG_INFO("AltitudeTask", "State reset for new run");
 }
 
-float AltitudeTask::calculateAltitude(float pressure, float pressureRef)
+float AltitudeTask::calculateAltitude(float pressure, float pressureRef, float temperatureRefK)
 {
     if (pressureRef <= 0.0f || pressure <= 0.0f) return 0.0f;
     
-    float tempRef = TEMP_REF;
-    if (_rocketModel->isTemperatureZeroed()) {
-        tempRef = _rocketModel->getLaunchpadBaseTemperature();
-    }
-
-    return (tempRef / TEMP_GRADIENT) * (1.0f - powf(pressure / pressureRef, N_INV));
+    return (temperatureRefK / TEMP_GRADIENT) * (1.0f - powf(pressure / pressureRef, N_INV));
 }
 
 bool AltitudeTask::updateRisingTrend(float ekfVelocityMps, const AltitudeConfig &cfg)

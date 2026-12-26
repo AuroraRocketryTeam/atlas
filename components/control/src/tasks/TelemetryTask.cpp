@@ -202,7 +202,7 @@ bool TelemetryTask::collectSensorData(TelemetryPacket &packet)
             packet.baro1.temperature = outMs56Data1.temperature;
             packet.baro_altitude = relAltitude_tele(outMs56Data1.pressure,
                                                     _rocketModel->getLaunchpadBasePressure(),
-                                                    _rocketModel->getLaunchpadBaseTemperature());
+                                                    runtime_config_get_flight_snapshot().launch_site_temperature_c + 273.15f);
         }
 
         PressureSensorData outMs56Data2;
